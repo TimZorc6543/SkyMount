@@ -1,0 +1,844 @@
+"""ATTM Sky desktop controller. Run with python main.py."""
+
+import json
+import base64
+import math
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QShortcut, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QWidget,
+    QLabel,
+    QLineEdit,
+    QComboBox,
+    QPushButton,
+    QVBoxLayout,
+    QHBoxLayout,
+    QFormLayout,
+    QTabWidget,
+    QMessageBox,
+    QSpinBox,
+    QDoubleSpinBox,
+    QGroupBox,
+    QCheckBox,
+    QSizePolicy,
+)
+from skymap import SkyMap
+from connection import Demo, TCP
+from sky import CATALOG, matches, DETAILS, observe, plan, pose, wrap, DAY
+
+SETTINGS = Path.home() / ".attm-sky2.json"
+FIELDS = [
+    ("Latitude ° N", 46.05695, -90, 90, 5),
+    ("Longitude ° E", 14.50575, -180, 180, 5),
+    ("Elevation (m)", 295, -500, 9000, 0),
+    ("RA steps / degree", 2880, 100, 100000, 0),
+    ("DEC steps / degree", 2880, 100, 100000, 0),
+    ("RA direction", -1, -1, 1, 0),
+    ("DEC direction", 1, -1, 1, 0),
+    ("RA travel ±°", 90, 1, 90, 0),
+    ("DEC travel ±°", 100, 1, 100, 0),
+    ("Home HA for side A (°)", 0.0, -90, 90, 0),
+]
+STYLE = """
+QWidget {font:13px "Tahoma","DejaVu Sans";color:#101010;background:#efefef;}
+QWidget#chart,QWidget#page,QGroupBox {background:white;}
+QLabel,QCheckBox {background:transparent;}
+QLabel#data {font: bold 13px "Consolas","DejaVu Sans Mono";}
+QGroupBox {border:1px solid #969696;margin-top:8px;padding:8px 7px 5px;font-weight:bold;}
+QGroupBox::title {subcontrol-origin:margin;left:8px;background:white;padding:0 4px;}
+QPushButton,QTabBar::tab {padding:4px 9px;border:1px solid #777;border-top-color:#aaa;border-left-color:#aaa;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #fcfcfc,stop:1 #ddd);}
+QPushButton:hover {border-color:#222;background:#fafafa;}
+QPushButton:pressed {background:#ccc;border:1px inset #444;}
+QPushButton#primary {font-weight:bold;min-height:21px;}
+QPushButton#stop {font-weight:bold;border:2px solid #111;padding:6px 12px;}
+QComboBox,QSpinBox,QDoubleSpinBox,QLineEdit {border:1px inset #888;background:white;padding:3px 4px;selection-background-color:#222;selection-color:white;}
+QLineEdit:read-only {border:1px solid #ddd;}
+QComboBox QAbstractItemView {background:white;selection-background-color:#333;selection-color:white;}
+QTabWidget::pane {border:1px solid #aaa;background:white;}
+QTabBar::tab {padding:5px 22px;}
+QTabBar::tab:selected {font-weight:bold;background:white;border-bottom-color:white;}
+QWidget:disabled {color:#767676;}
+QPushButton:disabled {background:#eee;border-color:#bbb;}
+QToolTip {background:#ffffe1;color:#111;border:1px solid #555;}
+"""
+
+
+def button(title, fn, name=""):
+    w = QPushButton(title)
+    w.setObjectName(name)
+    w.clicked.connect(lambda: fn())
+    return w
+
+
+def row(*items):
+    layout = QHBoxLayout()
+    for item in items:
+        layout.addWidget(item)
+    return layout
+
+
+def label(text="", name=""):
+    w = QLabel(text)
+    w.setObjectName(name)
+    return w
+
+
+class Window(QWidget):
+    link = None
+    state = "OFFLINE"
+    pos = (0, 0)
+    pending = 0
+    demo = None
+    context_ok = True
+    sent_goal = None
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ATTM Sky")
+        rect = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1150, rect.width() - 24), min(780, rect.height() - 48))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 7, 8, 7)
+        root.setSpacing(6)
+        self.port = QComboBox()
+        self.ports()
+        self.ip = QLineEdit("192.168.4.1")
+        self.ip.setMaximumWidth(146)
+        self.ip.setToolTip("UNO R4 address • TCP 5000")
+        self.connect_btn = button("Connect", self.connect_mount)
+        self.power = label()
+        self.power.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.link_status = label()
+        top = row(
+            label("Connection"),
+            self.port,
+            self.ip,
+            self.connect_btn,
+            self.link_status,
+            self.power,
+        )
+        top.setStretch(5, 1)
+        root.addLayout(top)
+        self.warning = label()
+        self.warning.setAlignment(Qt.AlignCenter)
+        self.warning.setStyleSheet("background:#8c1717;color:white;font:bold 14px Tahoma;padding:6px;")
+        root.addWidget(self.warning)
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+        page = QWidget()
+        page.setObjectName("page")
+        self.tabs.addTab(page, "Tracking")
+        body = QHBoxLayout(page)
+        body.setContentsMargins(7, 4, 7, 6)
+        chart = QVBoxLayout()
+        self.map = SkyMap()
+        self.map.setObjectName("chart")
+        self.map.selected.connect(self.pick)
+        chart.addWidget(self.map, 1)
+        toolbar = QHBoxLayout()
+        for title, attr in [
+            ("Grid", "grid"),
+            ("Constellations", "lines"),
+            ("Camera FOV", "fov"),
+        ]:
+            cb = QCheckBox(title)
+            cb.setChecked(True)
+            cb.toggled.connect(lambda checked, key=attr: self.overlay(key, checked))
+            toolbar.addWidget(cb)
+        toolbar.addStretch()
+        toolbar.addWidget(button("Reset view", self.map.reset))
+        chart.addLayout(toolbar)
+        body.addLayout(chart, 3)
+        column = QVBoxLayout()
+        body.addLayout(column, 2)
+        left = QGroupBox("Target")
+        right = QGroupBox("Mount")
+        tracking = QGroupBox("Tracking")
+        for group in (left, right, tracking):
+            column.addWidget(group)
+        l = QVBoxLayout(left)
+        r = QVBoxLayout(right)
+        t = QVBoxLayout(tracking)
+        for group in (l, r, t):
+            group.setSpacing(5)
+            group.setContentsMargins(5, 9, 5, 4)
+        self.target = QComboBox()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search catalogue or click a star")
+        l.addWidget(self.search)
+        self.target.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.target.setMinimumContentsLength(14)
+        self.target.addItems(matches(""))
+        self.search.textChanged.connect(self.filter_targets)
+        l.addWidget(self.target)
+        self.description = label()
+        self.ra, self.dec = QLineEdit(), QLineEdit()
+        l.addLayout(row(label("RA"), self.ra, label("DEC"), self.dec))
+        self.skydata = label("", "data")
+        l.addWidget(self.skydata)
+        self.side = QComboBox()
+        self.side.addItems(["A", "B"])
+        self.side.setMaximumWidth(65)
+        l.addLayout(row(label("Mount side"), self.side, self.description))
+        self.preview = label()
+        self.preview.setMinimumHeight(32)
+        self.preview.setWordWrap(True)
+        l.addWidget(self.preview)
+        self.goto = button("Go to target", self.go)
+        self.syncbtn = button("Sync target", self.sync)
+        l.addLayout(row(self.goto, self.syncbtn))
+        self.axes = label("", "data")
+        self.axes.setToolTip("Estimated mechanical axes from steps counted since home")
+        r.addWidget(self.axes)
+        self.home = button("Set home", self.set_home)
+        self.back = button("Return home", lambda: self.move(0, 0))
+        r.addLayout(row(self.home, self.back))
+        self.step = QComboBox()
+        self.step.addItems(["0.01", "0.05", "0.1", "0.5", "1", "5"])
+        self.step.setCurrentIndex(2)
+        r.addLayout(row(label("Jog distance (°)"), self.step))
+        self.jogs = [
+            button(t, lambda i=i: self.jog(i))
+            for i, t in enumerate(["RA −", "RA +", "DEC −", "DEC +"])
+        ]
+        r.addLayout(row(*self.jogs))
+        self.minutes = QSpinBox()
+        self.minutes.setRange(1, 720)
+        self.minutes.setValue(30)
+        self.focal = QSpinBox()
+        self.focal.setRange(8, 4000)
+        self.focal.setValue(408)
+        self.focal.setSuffix(" mm")
+        self.focal.setToolTip("Actual lens focal length, Sony a6700 sensor")
+        self.focal.valueChanged.connect(lambda value: self.overlay("focal", value))
+        self.minutes.setSuffix(" min")
+        t.addLayout(
+            row(label("Focal length"), self.focal, label("Duration"), self.minutes)
+        )
+        self.rate = label()
+
+        self.track = button("Start tracking", self.start, "primary")
+        t.addWidget(self.track)
+        self.setup_page()
+        self.status = label("", "data")
+        self.status.setMinimumWidth(180)
+        self.normal = button("Stop tracking and return home", self.stop_tracking, "primary")
+        t.addWidget(self.normal)
+        self.resetbtn = button("Clear fault", self.reset_fault)
+        self.stopbtn = button(" EMERGENCY STOP  ·  Esc ", self.stop, "stop")
+        footer = row(self.status, self.rate, self.resetbtn, self.stopbtn)
+        footer.setStretch(1, 1)
+        root.addLayout(footer)
+        self.note = label(
+            "Scroll to zoom, drag to pan, click to select. Double-click to center. Simulation uses no hardware."
+        )
+        self.note.setWordWrap(True)
+        self.note.setMinimumHeight(18)
+        root.addWidget(self.note)
+        QShortcut(QKeySequence("Escape"), self, activated=self.stop)
+        self.target.currentTextChanged.connect(self.select)
+        self.select(self.target.currentText())
+        self.side.currentTextChanged.connect(self.refresh)
+        for w in (self.ra, self.dec):
+            w.textChanged.connect(self.refresh)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(150)
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self.refresh)
+        self.clock.start(2000)
+        self.tick()
+
+    def setup_page(self):
+        self.settings = QWidget()
+        self.settings.setObjectName("page")
+        self.tabs.addTab(self.settings, "Setup")
+        box = QVBoxLayout(self.settings)
+        forms = QHBoxLayout()
+        box.addLayout(forms)
+        groups = []
+        for title in ("Site & alignment", "Motor calibration"):
+            group = QGroupBox(title)
+            forms.addWidget(group)
+            groups.append(QFormLayout(group))
+        try:
+            data = json.loads(SETTINGS.read_text())
+            if not isinstance(data, dict):
+                data = {}
+        except (ValueError, OSError):
+            data = {}
+        self.fields = []
+        for i, (name, default, lo, hi, digits) in enumerate(FIELDS):
+            w = QDoubleSpinBox() if digits else QSpinBox()
+            if digits:
+                w.setDecimals(digits)
+            w.setRange(lo, hi)
+            v = data.get(name, default)
+            if i == 9:
+                # Earlier versions applied this angle with the opposite sign.
+                w.setSingleStep(90)
+                if data.get("HA convention") != 2 or v not in (-90, 90):
+                    v = 0
+            w.setValue(
+                v
+                if isinstance(v, (float, int) if digits else int) and lo <= v <= hi
+                else default
+            )
+            if i in (5, 6):
+                w.setSingleStep(2)
+            groups[0 if i < 3 or i == 9 else 1].addRow(name, w)
+            self.fields.append(w)
+        groups[0].addRow(
+            label(
+                "Home = counterweight down, DEC +90°.\nFrom home, jog DEC −. If the tube points farther east,\nuse −90°. For west use +90°. Zero means unverified."
+            )
+        )
+        box.addWidget(
+            label(
+                "Disconnect to edit. Directions must be −1 or +1. Travel is measured from home.\nThe original gearing is a starting estimate. Verify both axes before fitting the camera."
+            )
+        )
+        self.roll = QSpinBox()
+        self.roll.setRange(-180, 180)
+        self.roll.setSuffix("°")
+        self.roll.setValue(
+            int(data.get("Camera rotation", 0))
+            if isinstance(data.get("Camera rotation"), int)
+            else 0
+        )
+        groups[0].addRow("Camera rotation", self.roll)
+        self.map.roll = self.roll.value()
+        self.roll.valueChanged.connect(lambda value: self.overlay("roll", value))
+        for field in self.fields[:3]:
+            field.valueChanged.connect(self.refresh)
+        box.addWidget(
+            label(
+                "Map • Amber = Polaris     Green = mount estimate     Red = target     Yellow = slew path     Cyan = camera frame"
+            )
+        )
+        box.addWidget(
+            label(
+                "The green crosshair uses pulse counts. Verify alignment after any slip or motor release. Camera rotation is relative to the mount."
+            )
+        )
+        box.addWidget(button("Save settings", self.save))
+        self.reset_sync()
+
+    def save(self):
+        if self.fields[-1].value() not in (-90, 0, 90):
+            self.note.setText("Use −90° for east, +90° for west or 0 for unverified.")
+            return
+        if 0 in self.config()[2:4]:
+            self.note.setText("Choose −1 or +1 for each direction.")
+            return
+        try:
+            SETTINGS.write_text(
+                json.dumps(
+                    {f[0]: w.value() for f, w in zip(FIELDS, self.fields)}
+                    | {"Camera rotation": self.roll.value(), "HA convention": 2},
+                    indent=2,
+                )
+            )
+            self.note.setText("Settings saved on this laptop.")
+        except (ValueError, OSError) as e:
+            self.note.setText(str(e))
+
+    def config(self):
+        return tuple(w.value() for w in self.fields[3:9])
+
+    def reset_sync(self):
+        self.offset = (self.fields[-1].value(), 0)
+
+    def filter_targets(self, query):
+        names = matches(query)
+        self.target.blockSignals(True)
+        self.target.clear()
+        self.target.addItems(names)
+        self.target.blockSignals(False)
+        self.select(self.target.currentText())
+
+    def overlay(self, key, value):
+        setattr(self.map, key, value)
+        self.map.invalidate()
+
+    def pick(self, name):
+        if self.state in ("TRACK", "SLEW") or time.monotonic() < self.pending:
+            return
+        self.search.clear()
+        if self.target.findText(name) < 0:
+            self.target.addItem(name)
+        self.target.setCurrentText(name)
+        self.note.setText("Selected " + name + ". Use Go to target to move.")
+
+    def reset_fault(self):
+        if self.confirm(
+            "Verify motion has stopped and the mount is secure. Clear fault and register home again?"
+        ):
+            self.send("RESET")
+
+    def ports(self):
+        self.port.clear()
+        self.port.addItems(["Simulation", "Wi-Fi"])
+
+    def session_context(self):
+        # Store only display metadata on the board. The actual pulse counter
+        # and deadline are independent of this description and laptop time.
+        name = self.target.currentText()
+        custom = [self.ra.text(), self.dec.text()] if name == "Custom ICRS" else []
+        params = [
+            [w.value() for w in self.fields],
+            list(self.offset),
+            self.side.currentIndex(),
+            self.focal.value(),
+            self.roll.value(),
+            name,
+            custom,
+        ]
+
+        def encode():
+            return base64.urlsafe_b64encode(
+                json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode()
+            ).decode("ascii")
+
+        token = encode()
+        if len(token) > 384:
+            params[5:] = ["", []]
+            token = encode()
+        return token
+
+    def restore_context(self):
+        fields, offset, side, focal, roll, name, custom = json.loads(
+            base64.b64decode(self.link.chart, altchars=b"-_", validate=True)
+        )
+        if (
+            len(fields) != len(FIELDS)
+            or len(offset) != 2
+            or side not in (0, 1)
+            or not isinstance(name, str)
+            or not isinstance(custom, list)
+            or not all(isinstance(v, str) for v in custom)
+            or not all(
+                type(v) in (float, int) and math.isfinite(v) and abs(v) <= 720
+                for v in offset
+            )
+            or any(
+                type(v) not in ((float, int) if spec[4] else (int,))
+                or not spec[2] <= v <= spec[3]
+                for spec, v in zip(FIELDS, fields)
+            )
+            or not fields[5]
+            or not fields[6]
+            or type(focal) != int
+            or type(roll) != int
+        ):
+            raise ValueError("Invalid session description")
+        for field, v in zip(self.fields, fields):
+            field.blockSignals(True)
+            field.setValue(v)
+            field.blockSignals(False)
+        self.offset = tuple(offset)
+        self.side.setCurrentIndex(int(side))
+        self.focal.setValue(focal)
+        self.roll.setValue(roll)
+        self.search.clear()
+        if name not in CATALOG:
+            name = "Custom ICRS"
+        if self.target.findText(name) < 0:
+            self.target.addItem(name)
+        self.target.setCurrentText(name)
+        self.select(name)
+        if name == "Custom ICRS" and len(custom) == 2:
+            self.ra.setText(custom[0])
+            self.dec.setText(custom[1])
+
+    def connect_mount(self):
+        if self.link:
+            self.drop(
+                "Disconnected. An active sidereal session continues on the controller."
+            )
+            return
+        if self.fields[-1].value() not in (-90, 0, 90):
+            self.note.setText("Use −90° for east, +90° for west or 0 for unverified.")
+            return
+        if 0 in self.config()[2:4]:
+            self.note.setText("Set both directions to −1 or +1 in Setup.")
+            return
+        try:
+            if self.port.currentIndex():
+                self.link = TCP(self.ip.text())
+            else:
+                if self.demo is None:
+                    self.demo = Demo()
+                self.link = self.demo
+            self.context_ok = True
+            self.sent_goal = None
+            self.state = "CONNECTING"
+            self.reset_sync()
+            self.note.setText("Reading controller status…")
+            self.tick()
+            self.refresh()
+        except (ValueError, OSError) as e:
+            self.drop(str(e))
+
+    def drop(self, msg):
+        if self.link:
+            try:
+                self.link.close()
+            except OSError:
+                pass
+        if self.state == "TRACK":
+            msg = "Detached. Tracking may still be running. Reconnect to check the timer or stop."
+        self.link = None
+        self.state = "OFFLINE"
+        self.refresh()
+        self.note.setText(msg)
+        self.pending = 0
+        self.tick()
+
+    def closeEvent(self, event):
+        self.map.timer.stop()
+        self.map.pool.shutdown(wait=False, cancel_futures=True)
+        self.drop("Closed")
+        event.accept()
+
+    def send(self, cmd):
+        if not self.link:
+            return
+        try:
+            self.link.send(cmd)
+            self.pending = time.monotonic() + 0.45
+            self.tick()
+        except (ValueError, OSError) as e:
+            self.drop(str(e))
+
+    def tick(self):
+        if self.link:
+            try:
+                reply = self.link.poll()
+                if reply:
+                    previous = self.state
+                    self.state, *self.pos = reply
+                    if previous != self.state:
+                        if previous == "CONNECTING" and self.state in (
+                            "TRACK",
+                            "DONE",
+                            "STOPPED",
+                            "LIMIT",
+                        ):
+                            try:
+                                self.restore_context()
+                            except (
+                                ValueError,
+                                TypeError,
+                                KeyError,
+                                OverflowError,
+                                RecursionError,
+                            ):
+                                self.context_ok = False
+                        if self.state == "TRACK":
+                            self.minutes.setValue(self.link.total // 60)
+                            self.note.setText(
+                                "Autonomous tracking. Disconnect leaves tracking running. Use Stop tracking to end it."
+                            )
+                        if self.state == "IDLE":
+                            self.context_ok = True
+                            if previous in ("SLEW", "TRACK") and not any(self.pos):
+                                self.note.setText("At registered home by step count. Verify the physical marks.")
+                        if not self.context_ok:
+                            self.note.setText(
+                                "Chart context unavailable. Stop remains available. Re-home before moving."
+                            )
+                        self.refresh()
+                        if self.state == "HOME_REQUIRED":
+                            self.note.setText(
+                                "Register mechanical home before movement."
+                            )
+                        if self.state in (
+                            "ESTOP",
+                            "LINK_LOST",
+                            "DRIVER",
+                            "TIMER",
+                        ):
+                            self.note.setText(
+                                {
+                                    "ESTOP": "Emergency stop latched. Secure the mount, clear the fault and re-home.",
+                                    "LINK_LOST": "Heartbeat lost. Verify position before clearing.",
+                                    "DRIVER": "Driver configuration failed. Check Power.h and UART wiring.",
+                                    "TIMER": "Timer failed. Check firmware.",
+                                }[self.state]
+                            )
+                        if self.state == "STOPPED":
+                            self.note.setText("Tracking stopped.")
+                        if self.state == "DONE":
+                            self.note.setText(
+                                "Session complete. Verify pointing before the next move."
+                            )
+                        if self.state == "LIMIT":
+                            self.note.setText(
+                                "RA travel limit reached. Motion stopped."
+                            )
+            except (OSError, ValueError) as e:
+                self.drop(str(e))
+                return
+        connected = bool(self.link)
+        active = self.state in ("TRACK", "SLEW")
+        fault = self.state in ("ESTOP", "DRIVER", "TIMER", "LINK_LOST")
+        self.power.setText(
+            (
+                "Battery  "
+                if isinstance(self.link, TCP) and " V" in self.link.info
+                else ""
+            )
+            + self.link.info
+            if connected
+            else "ATTM-Sky   ·   TCP 5000"
+        )
+        warning = getattr(self.link, "warning", "")
+        self.warning.setVisible(bool(warning))
+        self.warning.setText(warning + "   •   Check the pack. No automatic battery cutoff." if warning else "")
+        self.link_status.setText(
+            "Connected"
+            if connected and self.state != "CONNECTING"
+            else "Connecting…" if connected else "Offline"
+        )
+        self.normal.setVisible(self.state == "TRACK")
+        self.track.setVisible(self.state != "TRACK")
+        self.normal.setEnabled(self.state == "TRACK" and time.monotonic() > self.pending)
+        self.resetbtn.setVisible(fault)
+        self.resetbtn.setEnabled(fault and self.state not in ("DRIVER", "TIMER"))
+        self.search.setEnabled(not active)
+        idle = (
+            connected
+            and not active
+            and not fault
+            and self.state != "CONNECTING"
+            and time.monotonic() > self.pending
+        )
+        ready = idle and self.context_ok and self.state != "HOME_REQUIRED"
+        self.settings.setEnabled(not connected)
+        self.port.setEnabled(not connected)
+        self.ip.setEnabled(not connected and self.port.currentIndex() == 1)
+        self.connect_btn.setText(
+            "Detach"
+            if self.state == "TRACK"
+            else "Disconnect" if connected else "Connect"
+        )
+        self.home.setEnabled(idle)
+        for w in [*self.jogs, self.back, self.track, self.syncbtn]:
+            w.setEnabled(ready)
+        self.goto.setEnabled(ready and self.goal is not None)
+        for w in [self.target, self.side, self.ra, self.dec, self.minutes]:
+            w.setEnabled(not active)
+        self.stopbtn.setEnabled(connected)
+        ra, de, *_, limit, _ = self.config()
+        x, y = self.pos
+        known = (
+            connected
+            and self.context_ok
+            and not fault
+            and self.state not in ("HOME_REQUIRED", "CONNECTING")
+        )
+        aligned = self.offset[0] != 0
+        self.map.mount = (
+            (
+                x / ra + self.offset[0],
+                90 + y / de + self.offset[1],
+                self.fields[0].value(),
+            )
+            if known and aligned
+            else None
+        )
+        end = self.sent_goal if self.state == "SLEW" else self.goal if idle else None
+        self.map.destination = (
+            (end[0] / ra + self.offset[0], 90 + end[1] / de + self.offset[1])
+            if known and aligned and end
+            else None
+        )
+        self.map.update()
+        self.axes.setText(
+            f"RA {x/ra:+.4f}°    DEC {90+y/de:+.4f}°"
+            if known
+            else "RA   —       DEC   —"
+        )
+        remain = max(0, (limit - x / ra) * DAY / 360 / 60)
+        self.rate.setText(
+            f"{360*ra/DAY:.3f} pulses/s   ·   RA limit in {remain:.1f} min"
+            if known
+            else "Sidereal   ·   RA only"
+        )
+        extra = ""
+        if self.state == "TRACK" and self.link:
+            mins, seconds = divmod(self.link.remaining, 60)
+            extra = f"   {mins//60:02}:{mins%60:02}:{seconds:02} left"
+        self.status.setText(
+            self.port.currentText() + "   /   " + self.state.replace("_", " ") + extra
+        )
+
+    def select(self, name):
+        kind, mag = DETAILS.get(name, ("ICRS" if name else "No results", ""))
+        self.description.setText(kind + ("   ·   V magnitude " + mag if mag else ""))
+        self.target.setToolTip(name)
+        for field, value in zip((self.ra, self.dec), CATALOG.get(name, ("", ""))):
+            field.setReadOnly(name != "Custom ICRS")
+            field.blockSignals(True)
+            field.setText(value)
+            field.blockSignals(False)
+        self.refresh()
+
+    def observe(self):
+        return observe(
+            self.ra.text(), self.dec.text(), *(w.value() for w in self.fields[:3])
+        )
+
+    def refresh(self, *args):
+        self.goal = None
+        self.map.set_site(tuple(w.value() for w in self.fields[:3]))
+        self.map.target = None
+        self.map.update()
+        try:
+            sky = self.observe()
+            h, d, alt, az = sky
+            title = self.target.currentText().split("  ")[0].strip()
+            self.map.target = (alt, az, title or "Target")
+            self.skydata.setText(f"Alt {alt:.1f}°   Az {az:.1f}°   HA {h:+.1f}°")
+        except Exception:
+            self.skydata.setText("Enter RA in hours and DEC in degrees")
+            self.preview.setText("Example   05:35:17.3   /   -05:23:28")
+            return
+        if self.state not in ("IDLE", "STOPPED", "DONE", "LIMIT", "TRACK", "SLEW"):
+            self.preview.setText("Set home to preview the move.")
+            return
+        if self.offset[0] == 0:
+            self.preview.setText("GoTo needs a verified home HA (±90°) in Setup or a star sync.")
+            return
+        try:
+            a, b, dt = plan(
+                self.pos, sky, self.side.currentText(), self.offset, self.config()
+            )
+            ra, de = self.config()[:2]
+            self.preview.setText(
+                f"Move RA {(a-self.pos[0])/ra:+.2f}°   ·   DEC {(b-self.pos[1])/de:+.2f}°\nApprox. {dt:.0f} s at hardware speed"
+            )
+            self.goal = a, b
+        except ValueError as e:
+            other = "B" if self.side.currentText() == "A" else "A"
+            try:
+                plan(self.pos, sky, other, self.offset, self.config())
+            except ValueError:
+                self.preview.setText(str(e))
+            else:
+                self.preview.setText(f"Check clearance and select side {other} to preview an in-range move.")
+
+    def confirm(self, text):
+        return (
+            isinstance(self.link, Demo)
+            or QMessageBox.question(
+                self,
+                "Confirm mount action",
+                text,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            == QMessageBox.Yes
+        )
+
+    def set_home(self):
+        if self.confirm(
+            "Is the counterweight down and DEC at +90°?\nCheck clearance and driver directions. This registers the current pose and resets sync."
+        ):
+            self.reset_sync()
+            self.note.setText(
+                "Check direction with small jogs. Center a known star before syncing."
+            )
+            self.send("HOME " + " ".join(map(str, self.config())))
+            self.refresh()
+
+    def move(self, a, b):
+        ra, de, _, _, lr, ld = self.config()
+        if (
+            abs(a) > lr * ra
+            or abs(b) > ld * de
+            or abs(a - self.pos[0]) > 90 * ra
+            or abs(b - self.pos[1]) > 100 * de
+        ):
+            self.note.setText("Move exceeds travel limits.")
+            return
+        self.note.setText(
+            "Watch clearance. After arrival, check framing and start tracking separately."
+        )
+        self.sent_goal = (a, b)
+        self.send(f"G {a} {b}")
+
+    def go(self):
+        self.refresh()
+        if self.goal and self.confirm(
+            self.preview.text() + "\nIs the full path clear?"
+        ):
+            self.refresh()
+            if self.goal:
+                self.move(*self.goal)
+
+    def jog(self, i):
+        p = list(self.pos)
+        k = i // 2
+        p[k] += (-1 if i % 2 == 0 else 1) * max(
+            1, round(float(self.step.currentText()) * self.config()[k])
+        )
+        self.move(*p)
+
+    def sync(self):
+        if not self.confirm(
+            "Is the selected object centered on the indicated mount side?"
+        ):
+            return
+        try:
+            h, d, alt, _ = self.observe()
+            if not alt >= 5:
+                raise ValueError()
+            a, b = pose(h, d, self.side.currentText())
+            ra, de = self.config()[:2]
+            offset = wrap(a - self.pos[0] / ra), b - self.pos[1] / de
+            if abs(abs(offset[0])-90) > 15 or abs(offset[1]) > 15:
+                self.note.setText("Large sync correction. Check home, mount side, motor signs and scale.")
+                return
+            self.offset = offset
+            self.note.setText(
+                f"Session sync applied. RA offset {self.offset[0]:+.3f}°   DEC offset {self.offset[1]:+.3f}°"
+            )
+            self.refresh()
+        except (ValueError, TypeError):
+            self.note.setText("Select a valid object above 5° altitude.")
+
+    def start(self):
+        ra, _, _, _, limit, _ = self.config()
+        if self.pos[0] + self.minutes.value() * 60 * 360 * ra / DAY > limit * ra:
+            self.note.setText("Session exceeds RA travel. Shorten it or reposition.")
+            return
+
+        self.note.setText("Requesting tracking. Wait for TRACK before disconnecting.")
+        self.send(f"T {self.minutes.value()} {self.session_context()}")
+
+    def stop_tracking(self):
+        if self.state == "TRACK":
+            self.sent_goal = (0, 0)
+            self.note.setText("Returning home. Stay connected until IDLE. Esc stops motion.")
+            self.send("STOP")
+
+    def stop(self):
+        self.note.setText(
+            "Stop requested. Verify motion has stopped before approaching."
+        )
+        self.send("ESTOP")
+
+
+if __name__ == "__main__":
+    app = QApplication([])
+    app.setStyle("Windows")
+    app.setStyleSheet(STYLE)
+    window = Window()
+    window.show()
+    app.exec()

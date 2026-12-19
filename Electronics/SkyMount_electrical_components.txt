@@ -1,0 +1,43 @@
+Skymount - Electrical components
+BRESSER EXOS-1 mount
+
+
+Controller and drive
+--------------------
+Qty  Component                  Model and specifications
+ 1   Controller                 Arduino UNO R4 WiFi, integrated Wi-Fi
+ 1   Right ascension (RA) motor STEPPERONLINE 17ME15-1504S
+ 1   Declination (DEC) motor    STEPPERONLINE 17ME15-1504S
+ 1   RA stepper driver          BIGTREETECH TMC2209 V1.3
+ 1   DEC stepper driver         BIGTREETECH TMC2209 V1.3
+
+Battery and power
+-----------------
+Qty  Component                  Specifications
+ 1   Li-ion battery pack        3S1P, three 21700 cells, 4500 mAh
+                                10.8 V nominal, 12.6 V full, 48.6 Wh
+ 1   Main power switch
+ 1   Resettable circuit breaker 5 A
+ 2   Electrolytic capacitors    470 µF, 25 V each, one per driver
+
+Indicators and sound
+--------------------
+Qty  Component                  Arduino pin
+ 1   Red status LED             D3
+ 1   Yellow status LED          D4
+ 1   Green status LED           D5
+ 1   Blue status LED            D6
+ 1   Passive 3-pin buzzer module D2
+
+Wiring and assembly
+-------------------
+Quantities unspecified
+
+ - Power and ground wiring
+ - Signal wiring and jumper wires
+ - Driver UART wiring to Arduino D0 (RX) and D1 (TX)
+ - Power distribution board or bus bars
+ - PCB protoboard
+ - Solder
+ - Other cables
+ - gx16 connectors

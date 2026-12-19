@@ -1,0 +1,69 @@
+3. System Architecture
+
+SkyMount consists of three main systems: the mechanical mount, the onboard electronics and the computer software. These systems work together to locate and track celestial objects using a motorized German equatorial mount.
+
+3.1 Mechanical Setup
+
+Before use, the stand needs to be manually assembled, levelled, balanced and polar aligned. The Right Ascension (RA) axis must be aligned with the Earth's rotational axis to allow accurate tracking of celestial objects. The telescope, camera and counterweights must also be properly balanced to reduce mechanical stress and the load on the stepper motors.
+
+Both the Right Ascension (RA) and Declination (DEC) axes are driven by individual stepper motors connected to the mount's existing mechanical gearing through a belt and pulley system.
+
+3.2 Electrical System
+
+The onboard electronics are controlled by an Arduino UNO R4 WiFi microcontroller. The microcontroller is responsible for motor control, acceleration and deceleration, tracking calculations, battery voltage monitoring, status indicators and communication with the computer.
+
+Two TMC2209 stepper motor drivers independently control the RA and DEC motors. The entire onboard system is powered by a rechargeable 3S lithium-ion battery, allowing the stand to operate independently of an external power supply.
+
+To reduce power consumption, both motors are disabled when stationary, and the DEC motor is disabled during sidereal tracking. Four status LEDs and a buzzer provide visual and audible information about the current operating state and potential errors.
+
+3.3 Communication
+
+Once powered on, the onboard microcontroller creates a local Wi-Fi network. The user connects a laptop to this network and controls the stand through a Python-based graphical user interface (GUI).
+
+Communication between the computer and the microcontroller is established using the TCP/IP protocol. The computer sends movement commands, calibration parameters and tracking instructions, while the microcontroller continuously reports its operating state, motor positions, battery voltage and remaining tracking time.
+
+The system operates entirely offline and does not require an internet connection or external server.
+
+3.4 Software and Calibration
+
+The computer software is responsible for the graphical user interface, astronomical calculations, celestial object database, target selection and movement planning.
+
+Before operation, the user enters the observing location, including latitude, longitude and elevation, and configures the motor calibration parameters, movement directions and mechanical travel limits.
+
+Once the connection is established, the user manually positions the stand in its mechanical home position and registers it through the GUI. This establishes a reference point from which all subsequent motor movements are calculated. Additional alignment corrections can be performed by centring a known celestial object and synchronizing the mount's calculated position with its actual pointing direction.
+
+The software also includes an interactive offline sky map that displays the current sky based on the user's location, date and time. The map displays celestial objects, Polaris, the selected target, the estimated telescope pointing direction, the planned movement path and the camera's field of view.
+
+3.5 Target Selection and Positioning
+
+The user can select a desired celestial object from the integrated database, select an object directly from the sky map or manually enter its celestial coordinates.
+
+Using the current date, time and geographical location, the software calculates the object's position in the sky and converts its celestial coordinates into the required mechanical RA and DEC axis positions. The software also accounts for the estimated movement duration and configured mechanical travel limits.
+
+Once the movement is confirmed, both stepper motors move simultaneously towards the calculated position. Acceleration and deceleration are applied to provide smoother movement, reduce mechanical stress and minimize the possibility of missed motor steps.
+
+The telescope's estimated position is continuously updated based on the number of motor steps executed by the microcontroller.
+
+3.6 Autonomous Tracking
+
+Once the telescope reaches the desired position, the user can make additional positioning corrections, select the desired tracking duration and begin sidereal tracking.
+
+During tracking, the RA motor rotates at a constant sidereal tracking rate to compensate for the Earth's rotation, while the DEC axis remains stationary. Tracking begins without acceleration to avoid introducing an initial positioning error.
+
+The onboard microcontroller independently generates the required motor pulses and manages the tracking duration. This allows the computer to be disconnected, switched off or placed into sleep mode without interrupting the tracking process.
+
+The user can reconnect to the stand at any time to monitor its current position, battery voltage, operating state and remaining tracking time.
+
+Once the selected tracking duration has elapsed, the microcontroller automatically stops tracking. The user can also manually stop tracking and initiate an automatic return to the mechanical home position.
+
+3.7 Safety and Error Handling
+
+The system includes several software-based safety mechanisms, including configurable mechanical travel limits, communication monitoring, battery voltage warnings and an emergency stop function.
+
+During positioning movements, the microcontroller monitors the connection with the computer and stops movement if communication is unexpectedly interrupted. During autonomous tracking, the connection is no longer required.
+
+The emergency stop function immediately interrupts motor movement. Following an emergency stop or a positioning fault, the user must clear the fault and re-establish the mechanical home position before continuing operation.
+
+Battery voltage warnings are displayed through the GUI and onboard LED indicators without interrupting the tracking process.
+
+The current system uses open-loop motor control without physical position encoders. Consequently, its positioning accuracy depends on correct mechanical calibration, polar alignment and the absence of missed motor steps or mechanical slippage.

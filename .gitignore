@@ -179,3 +179,13 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# ATTM - Private configuration
+secrets.h
+arduino_secrets.h
+.attm-sky2.json
+
+# Arduino compiled files
+*.bin
+*.hex
+*.elf
