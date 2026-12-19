@@ -189,3 +189,6 @@ arduino_secrets.h
 *.bin
 *.hex
 *.elf
+
+.idea/
+*.iml
