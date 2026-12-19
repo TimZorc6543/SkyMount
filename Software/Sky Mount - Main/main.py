@@ -98,7 +98,7 @@ class Window(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ATTM Sky")
+        self.setWindowTitle("SkyMount")
         rect = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1150, rect.width() - 24), min(780, rect.height() - 48))
         root = QVBoxLayout(self)
@@ -595,7 +595,7 @@ class Window(QWidget):
             )
             + self.link.info
             if connected
-            else "ATTM-Sky   ·   TCP 5000"
+            else "SkyMount   ·   TCP 5000"
         )
         warning = getattr(self.link, "warning", "")
         self.warning.setVisible(bool(warning))
