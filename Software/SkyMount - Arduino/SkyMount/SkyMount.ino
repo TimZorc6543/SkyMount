@@ -7,7 +7,10 @@
 constexpr int RS = 9, RD = 8, DS = 12, DD = 11;
 constexpr long HZ = 24000, MAX_RATE = 6600, ACCEL = 1500;
 constexpr uint32_t DAY_TICKS = 2067938172UL; // 86164.0905 * 24000
-constexpr float LOW_V = 10.5f, HIGH_V = 13.05f, LOW_CLEAR_V = 10.9f;
+constexpr float LOW_V = 10.9f, VERY_LOW_V = 10.5f, HIGH_V = 13.05f;
+// Battery + -> 1990 ohms -> A0 -> 970 ohms -> GND.
+constexpr float ADC_REF_V = 5.0f; // nominal, verify under normal power
+constexpr float DIVIDER_RATIO = (1990.0f + 970.0f) / 970.0f;
 WiFiServer server(5000);
 WiFiClient client;
 FspTimer timer, batteryTimer;
@@ -42,7 +45,7 @@ bool gotPing = false;
 long speed2, divider;
 bool braking, session = false;
 volatile float volts = 0;
-volatile int warning = 0; // -1 low, 0 normal, +1 high. Independent of motion.
+volatile int warning = 0; // -2 very low, -1 low, 0 normal, +1 high. Independent of motion.
 int batteryStatus() {
   uint32_t sample = lastADC;
   return !sample || uint32_t(millis() - sample) > 500 ? 2 : warning;
@@ -51,11 +54,98 @@ char line[400];
 int used = 0;
 bool bad = false;
 
+// Original audition numbers. Zero Hz is a rest, zero duration ends a tune.
+struct Beat { uint16_t hz, ms; };
+struct Tune { uint8_t id; Beat notes[16]; };
+const Tune tunes[] = {
+  {1,     {{1550,65},{0,40},{2450,105}}}, // Twin chirp
+  {2,       {{1040,95},{0,28},{1560,95},{0,28},{2080,180}}}, // ESC rise
+  {4,    {{2000,55},{0,65},{2000,55},{0,130},{1000,120},{1500,170}}}, // Rotor check
+  {5,   {{2600,90},{1950,90},{1300,90},{650,200}}}, // Throttle cut
+  {7,      {{950,180},{0,90},{1900,45},{0,55},{1900,45}}}, // Pad ready
+  {9,      {{1750,70},{0,90},{1750,70},{0,90},{1750,70},{0,180},{2850,290}}}, // Stage one
+  {10,  {{1200,120},{0,100},{1500,100},{0,75},{1800,80},{0,50},{2400,220}}}, // Arming ladder
+  {12,     {{3100,50},{2200,60},{0,130},{3100,50},{2200,60},{0,220},{1200,230}}}, // Separation
+  {14,    {{2100,55},{0,25},{1400,65}}}, // Switch down
+  {16,         {{1550,120},{0,55},{2325,52},{0,55},{1550,120}}}, // Marker
+  {17,      {{990,65},{0,28},{1320,65},{0,28},{1980,170},{0,75},{2640,75}}}, // Clearance
+  {27,    {{1450,180},{0,110},{1100,200},{0,110},{750,350}}}, // Low reserve
+  {33, {{3100,90},{0,40},{2100,90},{0,40},{1100,150},{0,120},{3100,90},{0,40},{2100,90},{0,40},{1100,150}}}, // Master warning
+  {35,          {{2900,75},{0,45},{2900,75},{0,45},{2900,75},{0,95},{1450,120},{0,40},{725,360}}}, // Abort
+};
+
+// All audio runs on the main thread. The motion interrupt only posts events.
+class Buzzer {
+  const Tune *active = nullptr;
+  uint8_t queue[8], size = 0, index = 0;
+  uint32_t started = 0, duration = 0;
+public:
+  void cancel(uint8_t id) {
+    if (active && (!id || active->id == id)) {
+      noTone(2);
+      active = nullptr;
+    }
+    uint8_t keep = 0;
+    for (uint8_t i=0; i<size; ++i)
+      if (id && queue[i] != id) queue[keep++] = queue[i];
+    size = keep;
+  }
+  void play(uint8_t id, bool urgent = false) {
+    if (!Power::BEEP || !id) return;
+    if (urgent) cancel(0);
+    if (size < sizeof(queue)) queue[size++] = id;
+    service();
+  }
+  void service() {
+    if (active && uint32_t(millis()-started) < duration) return;
+    if (active && !active->notes[index].ms) {
+      noTone(2);
+      active = nullptr;
+    }
+    if (!active && size) {
+      for (const Tune &t : tunes)
+        if (t.id == queue[0]) active = &t;
+      --size;
+      memmove(queue, queue+1, size);
+      index = 0;
+    }
+    if (!active) return;
+    Beat b = active->notes[index++];
+    if (b.hz) tone(2, b.hz, b.ms);
+    else noTone(2);
+    duration = b.ms;
+    started = millis();
+  }
+  void waitAtBoot() {
+    while (active || size) { delay(1); service(); }
+  }
+} buzzer;
+
+void startupLights() {
+  for (int p=3; p<=6; ++p) {
+    digitalWrite(p, HIGH);
+    if (p != 6) delay(140);
+  }
+  buzzer.play(2);
+  buzzer.waitAtBoot();
+  delay(Power::BEEP ? 150 : 575);
+  for (int i=0; i<5; ++i) {
+    for (int p=3; p<=6; ++p) digitalWrite(p, i%2 ? HIGH : LOW);
+    delay(95);
+  }
+}
+
+bool minuteBeep = true;
+uint32_t minuteMark = 0;
+volatile uint8_t arrivalCue = 0, eventCue = 0;
+
 // Called in the timer or with interrupts masked. Keep holding torque on a
 // software stop. Only a driver failure disables outputs here.
 void trip(State reason) {
   if (state == TIMER || state == DRIVER)
     return;
+  eventCue = reason == LINK_LOST ? (state == SLEW ? 33 : 0) :
+             reason == ESTOP ? 35 : 12;
   state = reason;
   homed = false;
   needHold = false;
@@ -63,6 +153,7 @@ void trip(State reason) {
     Power::disable();
 }
 void finish(State result) {
+  eventCue = result == IDLE ? arrivalCue : result == LIMIT ? 12 : 9;
   state = result;
   needHold = true;
   // EXOS holds mechanically with DEC off. Retain the pulse coordinates.
@@ -150,12 +241,12 @@ void battery(timer_callback_args_t *) {
   static int n=0;
   sum+=analogRead(A0);
   if(++n==10){
-    float reading=(sum/10.0f)*5.0f*3.115f/16383.0f;
+    float reading=(sum/10.0f)*ADC_REF_V*DIVIDER_RATIO/16383.0f;
     volts = lastADC ? volts + 0.20f * (reading - volts) : reading;
-    if (volts <= LOW_V) warning = -1;
-    else if (volts >= HIGH_V) warning = 1;
-    else if ((warning < 0) ||
-             (warning > 0 && volts <= HIGH_V - 0.08f)) warning = 0;
+    if (volts <= VERY_LOW_V || (warning == -2 && volts < VERY_LOW_V + 0.10f)) warning = -2;
+    else if (volts <= LOW_V || (warning < 0 && volts < LOW_V + 0.10f)) warning = -1;
+    else if (volts >= HIGH_V || (warning == 1 && volts > HIGH_V - 0.08f)) warning = 1;
+    else warning = 0;
     lastADC=millis();
     sum=0; n=0;
   }
@@ -169,9 +260,9 @@ void report() {
   long a=x,b=y;
   uint32_t left=s==TRACK?(trackingTicks+HZ-1)/HZ:0;
   interrupts();
-  snprintf(out,sizeof(out),"SKY4 %s %ld %ld %ld %d %d %d %lu %lu %d %s\n",
+  snprintf(out,sizeof(out),"SKY5 %s %ld %ld %ld %d %d %d %lu %lu %d %d %s\n",
     names[s],a,b,mv,Power::actual[0],Power::actual[1],
-    int(Power::released),(unsigned long)totalSeconds,(unsigned long)left,warn,chart);
+    int(Power::released),(unsigned long)totalSeconds,(unsigned long)left,warn,int(minuteBeep),chart);
   client.print(out);
 }
 bool powerMode(Power::Mode mode) {
@@ -185,14 +276,15 @@ bool powerMode(Power::Mode mode) {
   }
   return true;
 }
-// Shared by GoTo, Return home and the normal end of manual tracking.
-void slewTo(long a, long b) {
+// G = GoTo, H = explicit return home, J = manual jog.
+void slewTo(long a, long b, char op) {
+    arrivalCue = op == 'H' ? 17 : op == 'J' ? 0 : 10;
     nx = labs(a - x);
     ny = labs(b - y);
     total = nx > ny ? nx : ny;
     if (!total) {
       noInterrupts();
-      if (homed) finish(IDLE);
+      if (homed) { arrivalCue = 0; finish(IDLE); }
       interrupts();
       return;
     }
@@ -210,10 +302,12 @@ void slewTo(long a, long b) {
     if (homed)
       state = SLEW;
     interrupts();
+    buzzer.play(7);
  }
 void command() {
   if (!strcmp(line, "P")) {
     lastPing = millis();
+    if (!gotPing) buzzer.play(5);
     gotPing=true;
     return;
   }
@@ -223,18 +317,16 @@ void command() {
   }
   if (!strcmp(line, "STOP")) {
     noInterrupts();
-    bool stopping = state == TRACK && homed;
-    if (stopping) {
-      state = STOPPED;
+    if (state == TRACK && homed) {
       trackingTicks = 0;
+      finish(STOPPED); // retain coordinates until an explicit move
     }
     interrupts();
-    if (stopping) {
-      if (!gotPing || uint32_t(millis()-lastPing)>1000)
-        alarm(LINK_LOST);
-      else
-        slewTo(0,0);
-    }
+    return;
+  }
+  if (gotPing && (!strcmp(line,"BEEP 0") || !strcmp(line,"BEEP 1"))) {
+    minuteBeep = line[5] == '1';
+    if (!minuteBeep) buzzer.cancel(1);
     return;
   }
   if (!strcmp(line, "RESET")) {
@@ -244,6 +336,7 @@ void command() {
     if (state != DRIVER && state != TIMER) {
       homed = false;
       state = HOME_REQUIRED;
+      buzzer.play(14);
     }
     return;
   }
@@ -273,14 +366,20 @@ void command() {
       state = IDLE;
     }
     interrupts();
+    if (homed) buzzer.play(4);
     return;
   }
   if (!homed)
     return;
-  if (sscanf(line, "G %ld %ld %c", &a, &b, &extra) == 2 && a >= -lx &&
+  if (!strcmp(line,"H")) {
+    slewTo(0,0,'H');
+    return;
+  }
+  if ((line[0]=='G' || line[0]=='J') && line[1]==' ' &&
+      sscanf(line+2, "%ld %ld %c", &a, &b, &extra) == 2 && a >= -lx &&
       a <= lx && b >= -ly && b <= ly && labs(a - x) <= 90 * rx &&
       labs(b - y) <= 100 * ry) {
-    slewTo(a,b);
+    slewTo(a,b,line[0]);
     return;
   }
   if (!strncmp(line,"T ",2)) {
@@ -298,30 +397,44 @@ void command() {
     digitalWrite(RD, sx > 0);
     phase = 0;
     trackingTicks = a * 60UL * HZ;
+    minuteMark = millis();
     noInterrupts();
     if (homed)
       state = TRACK;
     interrupts();
+    if (state == TRACK) buzzer.play(16);
     return;
   }
   alarm(ESTOP);
 }
 void signals() {
-  static State old = HOME_REQUIRED;
-  static bool sounded = false;
+  noInterrupts();
   State s = state;
-  if (s != old) {
-    if (Power::BEEP && s >= ESTOP)
-      tone(2, 900, 450);
-    else if (Power::BEEP && !sounded && (s == SLEW || s == TRACK)) {
-      tone(2, 2500, 150);
-      sounded = true;
-    }
-    old = s;
+  uint8_t cue = eventCue;
+  eventCue = 0;
+  interrupts();
+  uint32_t now = millis(), t = now % 6000;
+  if (cue) {
+    buzzer.cancel(1);
+    buzzer.play(cue, s >= ESTOP || s == LIMIT);
   }
+  if (s == TRACK && uint32_t(now-minuteMark) >= 60000UL) {
+    minuteMark += 60000UL;
+    if (minuteBeep) buzzer.play(1);
+  }
+  static int prior = 0;
+  static uint32_t lastLow = 0;
+  int level = batteryStatus();
+  if (level < 0) {
+    if (level < prior || uint32_t(now-lastLow) >= (level == -2 ? 20000UL : 30000UL)) {
+      lastLow = now;
+      buzzer.play(27);
+    }
+  } else if (prior < 0) buzzer.cancel(27);
+  prior = level;
+  buzzer.service();
   // Break before make. Blue is the only light used during tracking.
   static int lit = 0;
-  uint32_t now = millis(), t = now % 6000;
   int next = 0;
   bool warn = batteryStatus() != 0;
   if (s >= ESTOP) next = 3;
@@ -347,6 +460,7 @@ void setup() {
       pinMode(p, OUTPUT);
       digitalWrite(p, LOW);
     }
+  startupLights();
   analogReadResolution(14);
   Serial.begin(115200);
   if (Power::PROBE_ONLY)
@@ -368,8 +482,9 @@ void setup() {
   WiFi.config(IPAddress(192, 168, 4, 1));
   if (WiFi.beginAP(SKY_SSID, SKY_PASSWORD) != WL_AP_LISTENING) {
     digitalWrite(3, HIGH);
-    while (true)
-      delay(1000);
+    buzzer.play(12, true);
+    buzzer.waitAtBoot();
+    while (true) delay(1000);
   }
   delay(1500);
   server.begin();

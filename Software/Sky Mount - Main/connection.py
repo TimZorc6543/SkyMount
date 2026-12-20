@@ -11,6 +11,7 @@ class TCP:
     info = "Waiting for R4"
     total = remaining = 0
     chart = "-"
+    minute_beep = True
 
     def __init__(self, host):
         from ipaddress import IPv4Address
@@ -47,13 +48,16 @@ class TCP:
         while b"\n" in self.buffer:
             row, self.buffer = self.buffer.split(b"\n", 1)
             parts = row.decode("ascii").split()
-            if len(parts) != 12 or parts[0] != "SKY4":
+            if len(parts) != 13 or parts[0] != "SKY5":
                 raise OSError(
-                    "Expected SKY4. Check network and upload the new SkyMount sketch."
+                    "Expected SKY5. Check network and upload the new SkyMount sketch."
                 )
-            _, state, x, y, mv, ra, dec, off, total, remaining, warning, self.chart = parts
+            _, state, x, y, mv, ra, dec, off, total, remaining, warning, beep, self.chart = parts
+            if beep not in ("0", "1"):
+                raise ValueError("Invalid tracking beep status")
+            self.minute_beep = beep == "1"
             self.warning = {
-                "0": "", "-1": "LOW BATTERY", "1": "HIGH BATTERY VOLTAGE",
+                "-2": "VERY LOW BATTERY", "0": "", "-1": "LOW BATTERY", "1": "HIGH BATTERY VOLTAGE",
                 "2": "BATTERY READING UNAVAILABLE",
             }.get(warning, "CHECK BATTERY SENSOR")
             self.total, self.remaining = int(total), int(remaining)
@@ -82,6 +86,7 @@ class TCP:
 class Demo:
     total = remaining = 0
     chart = "-"
+    minute_beep = True
     info = "Demo   ·   no motors connected"
     state = "HOME_REQUIRED"
     x = y = 0
@@ -90,10 +95,18 @@ class Demo:
         op, *args = command.split()
         values = list(map(int, args[:1] if op == "T" else args))
         self.poll()
+        if op == "BEEP":
+            self.minute_beep = bool(values[0])
+            return
         if op == "STOP":
-            if self.state != "TRACK":
-                return
+            if self.state == "TRACK":
+                self.state = "STOPPED"
+                self.remaining = 0
+            return
+        if op == "H":
             op, values = "G", (0, 0)
+        elif op == "J":
+            op = "G"
         self.start = time.monotonic()
         self.origin = self.x, self.y
         if op == "T":

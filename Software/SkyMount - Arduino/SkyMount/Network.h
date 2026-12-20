@@ -1,3 +1,3 @@
 #pragma once
-#define SKY_SSID "wifi-name"
-#define SKY_PASSWORD "wifi-password"
+#define SKY_SSID "SkyMount Link"
+#define SKY_PASSWORD "123456789"

@@ -195,7 +195,7 @@ class Window(QWidget):
         self.axes.setToolTip("Estimated mechanical axes from steps counted since home")
         r.addWidget(self.axes)
         self.home = button("Set home", self.set_home)
-        self.back = button("Return home", lambda: self.move(0, 0))
+        self.back = button("Return home", lambda: self.move(0, 0, "H"))
         r.addLayout(row(self.home, self.back))
         self.step = QComboBox()
         self.step.addItems(["0.01", "0.05", "0.1", "0.5", "1", "5"])
@@ -222,12 +222,14 @@ class Window(QWidget):
         self.rate = label()
 
         self.track = button("Start tracking", self.start, "primary")
-        t.addWidget(self.track)
         self.setup_page()
         self.status = label("", "data")
         self.status.setMinimumWidth(180)
-        self.normal = button("Stop tracking and return home", self.stop_tracking, "primary")
-        t.addWidget(self.normal)
+        self.normal = button("Stop tracking", self.stop_tracking, "primary")
+        self.minute_beep = QCheckBox("1 min beep")
+        self.minute_beep.setToolTip("Play sound #1 every minute during tracking. Other alarms stay active.")
+        self.minute_beep.clicked.connect(lambda on: self.send(f"BEEP {int(on)}"))
+        t.addLayout(row(self.track, self.normal, self.minute_beep))
         self.resetbtn = button("Clear fault", self.reset_fault)
         self.stopbtn = button(" EMERGENCY STOP  ·  Esc ", self.stop, "stop")
         footer = row(self.status, self.rate, self.resetbtn, self.stopbtn)
@@ -510,7 +512,8 @@ class Window(QWidget):
             return
         try:
             self.link.send(cmd)
-            self.pending = time.monotonic() + 0.45
+            if not cmd.startswith("BEEP "):
+                self.pending = time.monotonic() + 0.45
             self.tick()
         except (ValueError, OSError) as e:
             self.drop(str(e))
@@ -572,10 +575,10 @@ class Window(QWidget):
                                 }[self.state]
                             )
                         if self.state == "STOPPED":
-                            self.note.setText("Tracking stopped.")
+                            self.note.setText("Tracking stopped in place. Click Return home when ready.")
                         if self.state == "DONE":
                             self.note.setText(
-                                "Session complete. Verify pointing before the next move."
+                                "Session complete. Click Return home when ready."
                             )
                         if self.state == "LIMIT":
                             self.note.setText(
@@ -605,6 +608,8 @@ class Window(QWidget):
             if connected and self.state != "CONNECTING"
             else "Connecting…" if connected else "Offline"
         )
+        self.minute_beep.setEnabled(connected and self.state != "CONNECTING")
+        self.minute_beep.setChecked(bool(connected and self.link.minute_beep))
         self.normal.setVisible(self.state == "TRACK")
         self.track.setVisible(self.state != "TRACK")
         self.normal.setEnabled(self.state == "TRACK" and time.monotonic() > self.pending)
@@ -757,7 +762,7 @@ class Window(QWidget):
             self.send("HOME " + " ".join(map(str, self.config())))
             self.refresh()
 
-    def move(self, a, b):
+    def move(self, a, b, op="G"):
         ra, de, _, _, lr, ld = self.config()
         if (
             abs(a) > lr * ra
@@ -771,7 +776,7 @@ class Window(QWidget):
             "Watch clearance. After arrival, check framing and start tracking separately."
         )
         self.sent_goal = (a, b)
-        self.send(f"G {a} {b}")
+        self.send("H" if op == "H" else f"{op} {a} {b}")
 
     def go(self):
         self.refresh()
@@ -788,7 +793,7 @@ class Window(QWidget):
         p[k] += (-1 if i % 2 == 0 else 1) * max(
             1, round(float(self.step.currentText()) * self.config()[k])
         )
-        self.move(*p)
+        self.move(*p, op="J")
 
     def sync(self):
         if not self.confirm(
@@ -824,8 +829,7 @@ class Window(QWidget):
 
     def stop_tracking(self):
         if self.state == "TRACK":
-            self.sent_goal = (0, 0)
-            self.note.setText("Returning home. Stay connected until IDLE. Esc stops motion.")
+            self.note.setText("Stop requested. Wait for confirmation.")
             self.send("STOP")
 
     def stop(self):
