@@ -2,6 +2,7 @@
 
 import json
 import math
+from functools import lru_cache
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,6 +14,7 @@ from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
 from PySide6.QtGui import (
     QPainter,
     QPainterPath,
+    QTransform,
     QPen,
     QColor,
     QPixmap,
@@ -58,6 +60,33 @@ def mount_basis(ha, dec, latitude):
         east,
         -math.sin(d) * equator + math.cos(d) * pole,
     )
+
+
+@lru_cache(maxsize=2)
+def tracking_path(ha, dec, latitude):
+    """Normalized future sky path from the current hour angle to setting."""
+    lat, d = map(math.radians, (latitude, dec))
+    # sin(altitude) = base + amplitude * cos(hour angle).
+    base = math.sin(lat) * math.sin(d)
+    amplitude = math.cos(lat) * math.cos(d)
+    if base >= amplitude - 1e-12:
+        span = 360.0  # Circumpolar target: one full sidereal revolution.
+    elif amplitude <= 1e-12 or base <= -amplitude:
+        return QPainterPath()
+    else:
+        setting = math.degrees(math.acos(-base / amplitude))
+        span = max(0.0, setting - ha)
+    path = QPainterPath()
+    steps = max(1, math.ceil(span * 2))
+    for i in range(steps + 1):
+        angle = ha + span * i / steps
+        alt, az = horizontal(mount_basis(angle, dec, latitude)[0])
+        point = project(max(0.0, alt), az)
+        if i == 0:
+            path.moveTo(point)
+        else:
+            path.lineTo(point)
+    return path
 
 
 def catalogue():
@@ -127,7 +156,9 @@ class SkyMap(QWidget):
         self.setMinimumSize(360, 340)
         self.zoom = 1.0
         self.pan = QPointF()
-        self.grid = self.lines = self.fov = True
+        self.flipped = False
+        self.grid = self.fov = True
+        self.lines = False
         self.focal = 408
         self.roll = 0
         self.site = None
@@ -171,6 +202,16 @@ class SkyMap(QWidget):
         self.cache = None
         self.update()
 
+    def set_flipped(self, checked):
+        if self.flipped == checked:
+            return
+        self.flipped = checked
+        # Rotate about the viewport center, retaining the current zoom and focus.
+        self.pan = -self.pan
+        self.drag = None
+        self.hits.clear()
+        self.invalidate()
+
     def reset(self):
         self.zoom = 1.0
         self.pan = QPointF()
@@ -181,9 +222,11 @@ class SkyMap(QWidget):
         self.center = QPointF(self.width() / 2, self.height() / 2)
         self.origin = self.center + self.pan * self.radius
         self.size_px = self.radius * self.zoom
+        # Reverse both axes for a half turn. Keep radii and text upright.
+        self.sky_scale = -self.size_px if self.flipped else self.size_px
 
     def xy(self, pt):
-        return self.origin + pt * self.size_px
+        return self.origin + pt * self.sky_scale
 
     def place(self, alt, az):
         return self.xy(project(alt, az))
@@ -322,8 +365,8 @@ class SkyMap(QWidget):
             )
             return
         pos = self.positions
-        x = pos[:, 0] * r + self.origin.x()
-        y = pos[:, 1] * r + self.origin.y()
+        x = pos[:, 0] * self.sky_scale + self.origin.x()
+        y = pos[:, 1] * self.sky_scale + self.origin.y()
         above = pos[:, 2] >= 0
         visible = above & (x >= 0) & (x < self.width()) & (y >= 0) & (y < self.height())
         if self.lines:
@@ -404,6 +447,13 @@ class SkyMap(QWidget):
         point = None
         if self.target and self.target[0] >= 0:
             target = self.place(*self.target[:2])
+            h0, d0 = self.target[3:5]
+            path = tracking_path(h0, d0, self.site[0])
+            transform = QTransform()
+            transform.translate(self.origin.x(), self.origin.y())
+            transform.scale(self.sky_scale, self.sky_scale)
+            p.setPen(QPen(QColor("#c084ff"), 1.9, Qt.SolidLine))
+            p.drawPath(transform.map(path))
         if self.mount:
             h, d, lat = self.mount
             axis, right, up = mount_basis(h, d, lat)
@@ -411,16 +461,24 @@ class SkyMap(QWidget):
             if alt >= 0:
                 point = self.place(alt, az)
             if self.destination:
-                p.setPen(QPen(QColor("#ffe265"), 1.6, Qt.DashLine))
-                last = None
+                pen = QPen(QColor("#ff8b29"), 1.8)
+                pen.setDashPattern([4.5, 3.0])
+                pen.setCapStyle(Qt.FlatCap)
+                p.setPen(pen)
+                # One path keeps dash spacing consistent across sample points.
+                slew = QPainterPath()
+                visible = False
                 for t in np.linspace(0, 1, 80):
                     hh = h + t * (self.destination[0] - h)
                     dd = d + t * (self.destination[1] - d)
                     a, z = horizontal(mount_basis(hh, dd, lat)[0])
-                    here = self.place(a, z) if a >= 0 else None
-                    if last is not None and here is not None:
-                        p.drawLine(last, here)
-                    last = here
+                    if a >= 0:
+                        if visible:
+                            slew.lineTo(self.place(a, z))
+                        else:
+                            slew.moveTo(self.place(a, z))
+                    visible = a >= 0
+                p.drawPath(slew)
             if point is not None and self.fov:
                 theta = math.radians(self.roll)
                 co = math.cos(theta)

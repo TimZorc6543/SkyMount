@@ -6,9 +6,44 @@ import time
 from sky import DAY, slew_seconds
 
 
+class BatteryEstimate:
+    """Approximate 3S Li-ion charge. Never used for alarms or motor control."""
+    curve = ((9.6, 0), (10.5, 5), (10.8, 10), (11.1, 20), (11.4, 40),
+             (11.55, 50), (11.7, 60), (11.85, 70), (12.0, 80),
+             (12.3, 90), (12.6, 100))
+
+    def __init__(self):
+        self.filtered = self.percent = self.last = None
+
+    def update(self, volts, now, warning="0"):
+        if volts is None or volts < 2:
+            self.filtered = self.percent = self.last = None
+            return None
+        if self.last is None:
+            self.filtered = volts
+        else:
+            # 15-second smoothing independent of polling rate.
+            alpha = 1 - math.exp(-max(0, now - self.last) / 15)
+            self.filtered += alpha * (volts - self.filtered)
+        # A low alarm takes priority over an old, higher estimate.
+        if warning in ("-1", "-2"):
+            self.filtered = min(self.filtered, 10.5 if warning == "-2" else 10.9)
+        self.last = now
+        v = min(12.6, max(9.6, self.filtered))
+        for (lo, p), (hi, q) in zip(self.curve, self.curve[1:]):
+            if v <= hi:
+                estimate = p + (q - p) * (v - lo) / (hi - lo)
+                # Keep the last displayed integer through small reversals.
+                if self.percent is None or abs(estimate - self.percent) >= 0.8:
+                    self.percent = round(estimate)
+                return self.percent
+
+
 class TCP:
     warning = ""
     info = "Waiting for R4"
+    battery_percent = None
+    battery_low = False
     total = remaining = 0
     chart = "-"
     minute_beep = True
@@ -22,6 +57,7 @@ class TCP:
         self.sock = socket.create_connection((str(addr), 5000), timeout=2)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(0.08)
+        self.gauge = BatteryEstimate()
         self.buffer = b""
         self.last = time.monotonic()
         self.valid = False
@@ -68,6 +104,10 @@ class TCP:
             power = f"RA {ra} / DEC {dec} mA RMS" if int(ra) else "Hardware current"
             if off == "1":
                 power = power.split(" /")[0] + " · DEC off"
+            self.battery_low = warning in ("-1", "-2")
+            self.battery_percent = self.gauge.update(
+                None if warning == "2" else int(mv) / 1000, self.last, warning
+            )
             self.info = f"{int(mv)/1000:.2f} V   ·   {power}"
             if warning == "2":
                 self.info = "— V   ·   " + power

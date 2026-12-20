@@ -1,6 +1,7 @@
 """ATTM Sky desktop controller. Run with python main.py."""
 
 import json
+from html import escape
 import base64
 import math
 import time
@@ -18,6 +19,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QFormLayout,
+    QLayout,
+    QScrollArea,
+    QFrame,
     QTabWidget,
     QMessageBox,
     QSpinBox,
@@ -39,8 +43,8 @@ FIELDS = [
     ("DEC steps / degree", 2880, 100, 100000, 0),
     ("RA direction", -1, -1, 1, 0),
     ("DEC direction", 1, -1, 1, 0),
-    ("RA travel ±°", 90, 1, 90, 0),
-    ("DEC travel ±°", 100, 1, 100, 0),
+    ("RA travel ±°", 90, 1, 180, 0),
+    ("DEC travel ±°", 100, 1, 180, 0),
     ("Home HA for side A (°)", 0.0, -90, 90, 0),
 ]
 STYLE = """
@@ -87,6 +91,29 @@ def label(text="", name=""):
     return w
 
 
+class MovePreview(QLabel):
+    """Reserve enough height for the current text at the actual panel width."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+    def fit_text(self):
+        lines = 2 * self.fontMetrics().lineSpacing() + 4
+        required = max(lines, self.fontMetrics().boundingRect(0, 0, max(1, self.width()), 10000, Qt.TextWordWrap, self.text()).height() + 3)
+        if self.minimumHeight() != required:
+            self.setMinimumHeight(required)
+
+    def setText(self, text):
+        super().setText(text)
+        QTimer.singleShot(0, self.fit_text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self.fit_text)
+
+
 class Window(QWidget):
     link = None
     state = "OFFLINE"
@@ -111,6 +138,7 @@ class Window(QWidget):
         self.ip.setToolTip("UNO R4 address • TCP 5000")
         self.connect_btn = button("Connect", self.connect_mount)
         self.power = label()
+        self.power.setToolTip("Estimated 3S battery charge. Only the percentage is smoothed.")
         self.power.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.link_status = label()
         top = row(
@@ -146,15 +174,29 @@ class Window(QWidget):
             ("Camera FOV", "fov"),
         ]:
             cb = QCheckBox(title)
-            cb.setChecked(True)
+            cb.setChecked(attr != "lines")
             cb.toggled.connect(lambda checked, key=attr: self.overlay(key, checked))
             toolbar.addWidget(cb)
+        flip = QCheckBox("Flip 180°")
+        flip.setToolTip("South up when checked, north up when unchecked. Display only.")
+        flip.toggled.connect(self.map.set_flipped)
+        toolbar.addWidget(flip)
         toolbar.addStretch()
         toolbar.addWidget(button("Reset view", self.map.reset))
         chart.addLayout(toolbar)
         body.addLayout(chart, 3)
-        column = QVBoxLayout()
-        body.addLayout(column, 2)
+        # Keep the map and emergency stop visible on short or scaled displays.
+        controls = QScrollArea()
+        controls.setFrameShape(QFrame.NoFrame)
+        controls.setWidgetResizable(True)
+        panel = QWidget()
+        panel.setObjectName("page")
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, 0, 2, 0)
+        column.setSpacing(5)
+        column.setSizeConstraint(QLayout.SetMinimumSize)
+        controls.setWidget(panel)
+        body.addWidget(controls, 2)
         left = QGroupBox("Target")
         right = QGroupBox("Mount")
         tracking = QGroupBox("Tracking")
@@ -184,9 +226,7 @@ class Window(QWidget):
         self.side.addItems(["A", "B"])
         self.side.setMaximumWidth(65)
         l.addLayout(row(label("Mount side"), self.side, self.description))
-        self.preview = label()
-        self.preview.setMinimumHeight(32)
-        self.preview.setWordWrap(True)
+        self.preview = MovePreview()
         l.addWidget(self.preview)
         self.goto = button("Go to target", self.go)
         self.syncbtn = button("Sync target", self.sync)
@@ -198,7 +238,7 @@ class Window(QWidget):
         self.back = button("Return home", lambda: self.move(0, 0, "H"))
         r.addLayout(row(self.home, self.back))
         self.step = QComboBox()
-        self.step.addItems(["0.01", "0.05", "0.1", "0.5", "1", "5"])
+        self.step.addItems(["0.01", "0.05", "0.1", "0.5", "1", "5", "10"])
         self.step.setCurrentIndex(2)
         r.addLayout(row(label("Jog distance (°)"), self.step))
         self.jogs = [
@@ -206,6 +246,14 @@ class Window(QWidget):
             for i, t in enumerate(["RA −", "RA +", "DEC −", "DEC +"])
         ]
         r.addLayout(row(*self.jogs))
+        self.manual_ra, self.manual_dec = QLineEdit(), QLineEdit()
+        for field in (self.manual_ra, self.manual_dec):
+            field.setPlaceholderText("0.00")
+            field.setToolTip("Absolute degrees from registered home. Enter both axes.")
+        self.manual_button = button("Slew to position", self.manual_slew)
+        r.addWidget(label("Manual slew · degrees from home (RA 0°, DEC 0°)"))
+        r.addLayout(row(label("RA"), self.manual_ra, label("DEC"), self.manual_dec,
+                        self.manual_button))
         self.minutes = QSpinBox()
         self.minutes.setRange(1, 720)
         self.minutes.setValue(30)
@@ -220,6 +268,14 @@ class Window(QWidget):
             row(label("Focal length"), self.focal, label("Duration"), self.minutes)
         )
         self.rate = label()
+        self.rate.setWordWrap(True)
+        self.target_limit = "—"
+        self.rate.setToolTip(
+            "Mount = time to the positive RA limit from the current position.\n"
+            "Target = time remaining after slewing to the selected object now.\n"
+            "Only RA travel is considered. The object may set sooner.\n"
+            "A single tracking session is limited to 720 minutes."
+        )
 
         self.track = button("Start tracking", self.start, "primary")
         self.setup_page()
@@ -230,6 +286,15 @@ class Window(QWidget):
         self.minute_beep.setToolTip("Play sound #1 every minute during tracking. Other alarms stay active.")
         self.minute_beep.clicked.connect(lambda on: self.send(f"BEEP {int(on)}"))
         t.addLayout(row(self.track, self.normal, self.minute_beep))
+        # Respect the styled font and padding instead of squeezing each row.
+        for widget in panel.findChildren(QWidget):
+            if isinstance(widget, (QPushButton, QLineEdit, QComboBox, QSpinBox)):
+                widget.ensurePolished()
+                widget.setMinimumHeight(max(widget.sizeHint().height(),
+                                            widget.fontMetrics().height() + 10))
+        column.addStretch()
+        controls.setMinimumWidth(panel.minimumSizeHint().width()
+                                 + controls.verticalScrollBar().sizeHint().width())
         self.resetbtn = button("Clear fault", self.reset_fault)
         self.stopbtn = button(" EMERGENCY STOP  ·  Esc ", self.stop, "stop")
         footer = row(self.status, self.rate, self.resetbtn, self.stopbtn)
@@ -301,7 +366,7 @@ class Window(QWidget):
         )
         box.addWidget(
             label(
-                "Disconnect to edit. Directions must be −1 or +1. Travel is measured from home.\nThe original gearing is a starting estimate. Verify both axes before fitting the camera."
+                "Disconnect to edit. Directions must be −1 or +1. Travel is measured from home. Save settings to keep your limits.\nThe original gearing is a starting estimate. Verify both axes before fitting the camera."
             )
         )
         self.roll = QSpinBox()
@@ -319,7 +384,7 @@ class Window(QWidget):
             field.valueChanged.connect(self.refresh)
         box.addWidget(
             label(
-                "Map • Amber = Polaris     Green = mount estimate     Red = target     Yellow = slew path     Cyan = camera frame"
+                "Map • Amber = Polaris     Green = mount estimate     Red = target     Orange = slew     Purple = tracking     Cyan = camera frame"
             )
         )
         box.addWidget(
@@ -590,16 +655,16 @@ class Window(QWidget):
         connected = bool(self.link)
         active = self.state in ("TRACK", "SLEW")
         fault = self.state in ("ESTOP", "DRIVER", "TIMER", "LINK_LOST")
-        self.power.setText(
-            (
-                "Battery  "
-                if isinstance(self.link, TCP) and " V" in self.link.info
-                else ""
-            )
-            + self.link.info
-            if connected
-            else "SkyMount   ·   TCP 5000"
-        )
+        power_text = self.link.info if connected else "SkyMount   ·   TCP 5000"
+        if isinstance(self.link, TCP) and " V" in power_text:
+            voltage, _, driver = power_text.partition("   ·   ")
+            percent = self.link.battery_percent
+            charge = "—%" if percent is None else f"{percent}%"
+            battery = f"Battery {escape(voltage)} ({charge})"
+            if self.link.battery_low:
+                battery = f'<b style="color:#b00020">{battery}</b>'
+            power_text = f"<span>{battery} &nbsp;·&nbsp; {escape(driver)}</span>"
+        self.power.setText(power_text)
         warning = getattr(self.link, "warning", "")
         self.warning.setVisible(bool(warning))
         self.warning.setText(warning + "   •   Check the pack. No automatic battery cutoff." if warning else "")
@@ -633,13 +698,14 @@ class Window(QWidget):
             else "Disconnect" if connected else "Connect"
         )
         self.home.setEnabled(idle)
-        for w in [*self.jogs, self.back, self.track, self.syncbtn]:
+        for w in [*self.jogs, self.back, self.track, self.syncbtn,
+                  self.manual_ra, self.manual_dec, self.manual_button]:
             w.setEnabled(ready)
         self.goto.setEnabled(ready and self.goal is not None)
         for w in [self.target, self.side, self.ra, self.dec, self.minutes]:
             w.setEnabled(not active)
         self.stopbtn.setEnabled(connected)
-        ra, de, *_, limit, _ = self.config()
+        ra, de = self.config()[:2]
         x, y = self.pos
         known = (
             connected
@@ -665,15 +731,15 @@ class Window(QWidget):
         )
         self.map.update()
         self.axes.setText(
-            f"RA {x/ra:+.4f}°    DEC {90+y/de:+.4f}°"
+            f"From home   RA {x/ra:+.4f}°   DEC {y/de:+.4f}°"
             if known
             else "RA   —       DEC   —"
         )
-        remain = max(0, (limit - x / ra) * DAY / 360 / 60)
+        remain = self.ra_minutes(x)
         self.rate.setText(
-            f"{360*ra/DAY:.3f} pulses/s   ·   RA limit in {remain:.1f} min"
+            f"{360*ra/DAY:.3f} pulses/s   ·   Mount RA limit {remain:.1f} min   ·   Target RA limit {self.target_limit}"
             if known
-            else "Sidereal   ·   RA only"
+            else f"Mount RA limit —   ·   Target RA limit {self.target_limit}"
         )
         extra = ""
         if self.state == "TRACK" and self.link:
@@ -699,8 +765,13 @@ class Window(QWidget):
             self.ra.text(), self.dec.text(), *(w.value() for w in self.fields[:3])
         )
 
+    def ra_minutes(self, steps):
+        ra, _, _, _, limit, _ = self.config()
+        return max(0, limit * ra - steps) * DAY / (360 * ra * 60)
+
     def refresh(self, *args):
         self.goal = None
+        self.target_limit = "—"
         self.map.set_site(tuple(w.value() for w in self.fields[:3]))
         self.map.target = None
         self.map.update()
@@ -708,13 +779,22 @@ class Window(QWidget):
             sky = self.observe()
             h, d, alt, az = sky
             title = self.target.currentText().split("  ")[0].strip()
-            self.map.target = (alt, az, title or "Target")
+            self.map.target = (alt, az, title or "Target", h, d)
             self.skydata.setText(f"Alt {alt:.1f}°   Az {az:.1f}°   HA {h:+.1f}°")
         except Exception:
             self.skydata.setText("Enter RA in hours and DEC in degrees")
             self.preview.setText("Example   05:35:17.3   /   -05:23:28")
             return
         if self.state not in ("IDLE", "STOPPED", "DONE", "LIMIT", "TRACK", "SLEW"):
+            # Planning only. Never assign a GoTo goal from an assumed position.
+            home_ha = self.fields[-1].value()
+            if self.state in ("OFFLINE", "HOME_REQUIRED") and home_ha in (-90, 90):
+                try:
+                    a, _, _ = plan((0, 0), sky, self.side.currentText(),
+                                   (home_ha, 0), self.config())
+                    self.target_limit = f"{self.ra_minutes(a):.1f} min (from home)"
+                except ValueError:
+                    pass
             self.preview.setText("Set home to preview the move.")
             return
         if self.offset[0] == 0:
@@ -729,6 +809,9 @@ class Window(QWidget):
                 f"Move RA {(a-self.pos[0])/ra:+.2f}°   ·   DEC {(b-self.pos[1])/de:+.2f}°\nApprox. {dt:.0f} s at hardware speed"
             )
             self.goal = a, b
+            if self.context_ok:
+                # The planner already accounts for sidereal motion during the slew.
+                self.target_limit = f"{self.ra_minutes(a):.1f} min"
         except ValueError as e:
             other = "B" if self.side.currentText() == "A" else "A"
             try:
@@ -767,8 +850,8 @@ class Window(QWidget):
         if (
             abs(a) > lr * ra
             or abs(b) > ld * de
-            or abs(a - self.pos[0]) > 90 * ra
-            or abs(b - self.pos[1]) > 100 * de
+            or abs(a - self.pos[0]) > 180 * ra
+            or abs(b - self.pos[1]) > 180 * de
         ):
             self.note.setText("Move exceeds travel limits.")
             return
@@ -786,6 +869,34 @@ class Window(QWidget):
             self.refresh()
             if self.goal:
                 self.move(*self.goal)
+
+    def manual_slew(self):
+        if not self.manual_button.isEnabled():
+            return
+        ra, de, _, _, lr, ld = self.config()
+        try:
+            a, b = (float(field.text().strip().replace("−", "-").replace(",", "."))
+                    for field in (self.manual_ra, self.manual_dec))
+        except ValueError:
+            self.note.setText("Enter both positions in degrees, for example RA 45 and DEC −30.")
+            return
+        if not (-lr <= a <= lr and -ld <= b <= ld):
+            self.note.setText(f"Outside travel limits. RA ±{lr}°, DEC ±{ld}° from home.")
+            return
+        x, y = round(a * ra), round(b * de)
+        if (x, y) == tuple(self.pos):
+            self.note.setText("Already at the requested position.")
+            return
+        if abs(x - self.pos[0]) > 180 * ra or abs(y - self.pos[1]) > 180 * de:
+            self.note.setText("Single move exceeds 180°. Return home first.")
+            return
+        link = self.link
+        if self.confirm(
+            f"Slew to RA {x/ra:+.4f}°, DEC {y/de:+.4f}° from home?\n"
+            f"Move RA {(x-self.pos[0])/ra:+.4f}°, DEC {(y-self.pos[1])/de:+.4f}°.\n"
+            "Is the full path clear?"
+        ) and self.link is link and self.manual_button.isEnabled():
+            self.move(x, y)
 
     def jog(self, i):
         p = list(self.pos)

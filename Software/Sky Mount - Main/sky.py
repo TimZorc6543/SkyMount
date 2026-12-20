@@ -88,6 +88,6 @@ def plan(position, sky, side, offsets, cfg):
         delay = slew_seconds(n)
     if abs(a) > lr * ra or abs(b) > ld * de:
         raise ValueError("Outside travel limits. Check side and home angle.")
-    if abs(a - x) > 90 * ra or abs(b - y) > 100 * de:
-        raise ValueError("Move too large. Return home first.")
+    if abs(a - x) > 180 * ra or abs(b - y) > 180 * de:
+        raise ValueError("Single move exceeds 180°. Return home first.")
     return a, b, delay

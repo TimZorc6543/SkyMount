@@ -9,8 +9,11 @@ constexpr long HZ = 24000, MAX_RATE = 6600, ACCEL = 1500;
 constexpr uint32_t DAY_TICKS = 2067938172UL; // 86164.0905 * 24000
 constexpr float LOW_V = 10.9f, VERY_LOW_V = 10.5f, HIGH_V = 13.05f;
 // Battery + -> 1990 ohms -> A0 -> 970 ohms -> GND.
-constexpr float ADC_REF_V = 5.0f; // nominal, verify under normal power
+constexpr float ADC_REF_V = 5.0f; // nominal scale used for the calibration below
 constexpr float DIVIDER_RATIO = (1990.0f + 970.0f) / 970.0f;
+// One-point correction on battery power: meter / original GUI voltage.
+// Keep the nominal 5 V scale above to avoid applying the same correction twice.
+constexpr float CALIBRATION = 12.26f / 12.36f;
 WiFiServer server(5000);
 WiFiClient client;
 FspTimer timer, batteryTimer;
@@ -241,7 +244,7 @@ void battery(timer_callback_args_t *) {
   static int n=0;
   sum+=analogRead(A0);
   if(++n==10){
-    float reading=(sum/10.0f)*ADC_REF_V*DIVIDER_RATIO/16383.0f;
+    float reading=(sum/10.0f)*ADC_REF_V*DIVIDER_RATIO*CALIBRATION/16383.0f;
     volts = lastADC ? volts + 0.20f * (reading - volts) : reading;
     if (volts <= VERY_LOW_V || (warning == -2 && volts < VERY_LOW_V + 0.10f)) warning = -2;
     else if (volts <= LOW_V || (warning < 0 && volts < LOW_V + 0.10f)) warning = -1;
@@ -347,8 +350,8 @@ void command() {
   if (sscanf(line, "HOME %ld %ld %ld %ld %ld %ld %c", &a, &b, &c, &d, &e, &f,
              &extra) == 6 &&
       a >= 100 && a <= 100000 && b >= 100 && b <= 100000 &&
-      (c == 1 || c == -1) && (d == 1 || d == -1) && e >= 1 && e <= 90 &&
-      f >= 1 && f <= 100) {
+      (c == 1 || c == -1) && (d == 1 || d == -1) && e >= 1 && e <= 180 &&
+      f >= 1 && f <= 180) {
     if (!powerMode(Power::HOLD))
       return;
     noInterrupts();
@@ -377,8 +380,8 @@ void command() {
   }
   if ((line[0]=='G' || line[0]=='J') && line[1]==' ' &&
       sscanf(line+2, "%ld %ld %c", &a, &b, &extra) == 2 && a >= -lx &&
-      a <= lx && b >= -ly && b <= ly && labs(a - x) <= 90 * rx &&
-      labs(b - y) <= 100 * ry) {
+      a <= lx && b >= -ly && b <= ly && labs(a - x) <= 180 * rx &&
+      labs(b - y) <= 180 * ry) {
     slewTo(a,b,line[0]);
     return;
   }
