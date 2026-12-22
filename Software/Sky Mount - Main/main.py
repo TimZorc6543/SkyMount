@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 from skymap import SkyMap
 from connection import Demo, TCP
-from sky import CATALOG, matches, DETAILS, observe, plan, pose, wrap, DAY
+from sky import Moon, CATALOG, matches, DETAILS, observe, plan, pose, wrap, DAY
 
 SETTINGS = Path.home() / ".attm-sky2.json"
 FIELDS = [
@@ -277,6 +277,12 @@ class Window(QWidget):
             "A single tracking session is limited to 720 minutes."
         )
 
+        self.recenter = QCheckBox("Recenter before tracking")
+        self.recenter.setChecked(True)
+        self.recenter.setToolTip(
+            "Correct up to 4° per axis before tracking. Uncheck to keep manual framing."
+        )
+        t.addWidget(self.recenter)
         self.track = button("Start tracking", self.start, "primary")
         self.setup_page()
         self.status = label("", "data")
@@ -675,6 +681,7 @@ class Window(QWidget):
         )
         self.minute_beep.setEnabled(connected and self.state != "CONNECTING")
         self.minute_beep.setChecked(bool(connected and self.link.minute_beep))
+        self.recenter.setEnabled(not active)
         self.normal.setVisible(self.state == "TRACK")
         self.track.setVisible(self.state != "TRACK")
         self.normal.setEnabled(self.state == "TRACK" and time.monotonic() > self.pending)
@@ -705,7 +712,7 @@ class Window(QWidget):
         for w in [self.target, self.side, self.ra, self.dec, self.minutes]:
             w.setEnabled(not active)
         self.stopbtn.setEnabled(connected)
-        ra, de = self.config()[:2]
+        ra, de, _, _, limit, _ = self.config()
         x, y = self.pos
         known = (
             connected
@@ -735,9 +742,15 @@ class Window(QWidget):
             if known
             else "RA   —       DEC   —"
         )
+        lunar = self.target.currentText()=="Moon"
+        self.track.setText("Track Moon" if lunar else "Start tracking")
         remain = self.ra_minutes(x)
+        rate = f"{360*ra/DAY:.3f} pulses/s"
+        if self.state == "TRACK" and lunar and self.moon is not None:
+            remain = self.moon.minutes_left(limit-x/ra)
+            rate = "Moon · RA + DEC"
         self.rate.setText(
-            f"{360*ra/DAY:.3f} pulses/s   ·   Mount RA limit {remain:.1f} min   ·   Target RA limit {self.target_limit}"
+            f"{rate}   ·   Mount RA limit {remain:.1f} min   ·   Target RA limit {self.target_limit}"
             if known
             else f"Mount RA limit —   ·   Target RA limit {self.target_limit}"
         )
@@ -761,6 +774,8 @@ class Window(QWidget):
         self.refresh()
 
     def observe(self):
+        if self.target.currentText() == "Moon":
+            return Moon(tuple(w.value() for w in self.fields[:3])).at()
         return observe(
             self.ra.text(), self.dec.text(), *(w.value() for w in self.fields[:3])
         )
@@ -769,14 +784,41 @@ class Window(QWidget):
         ra, _, _, _, limit, _ = self.config()
         return max(0, limit * ra - steps) * DAY / (360 * ra * 60)
 
+    def target_minutes(self, steps, delay):
+        if self.moon is None:
+            return self.ra_minutes(steps)
+        ra, _, _, _, limit, _ = self.config()
+        return self.moon.minutes_left(limit-steps/ra, delay)
+
     def refresh(self, *args):
         self.goal = None
         self.target_limit = "—"
         self.map.set_site(tuple(w.value() for w in self.fields[:3]))
         self.map.target = None
         self.map.update()
+        lunar = self.target.currentText() == "Moon"
+        self.moon = None
         try:
-            sky = self.observe()
+            body = Moon(self.map.site)
+            data = body.at()
+            self.map.set_moon(data[2:], body.path() if lunar and data[2]>=0 else [])
+            if lunar:
+                self.moon = body
+        except Exception:
+            self.map.set_moon(None, [])
+        try:
+            if lunar:
+                if self.moon is None:
+                    self.skydata.setText("Moon position unavailable")
+                    self.preview.setText("Check the clock and observing site.")
+                    return
+                sky = data
+                for field, value in zip((self.ra, self.dec), body.labels()):
+                    field.blockSignals(True)
+                    field.setText(value)
+                    field.blockSignals(False)
+            else:
+                sky = self.observe()
             h, d, alt, az = sky
             title = self.target.currentText().split("  ")[0].strip()
             self.map.target = (alt, az, title or "Target", h, d)
@@ -790,32 +832,40 @@ class Window(QWidget):
             home_ha = self.fields[-1].value()
             if self.state in ("OFFLINE", "HOME_REQUIRED") and home_ha in (-90, 90):
                 try:
-                    a, _, _ = plan((0, 0), sky, self.side.currentText(),
-                                   (home_ha, 0), self.config())
-                    self.target_limit = f"{self.ra_minutes(a):.1f} min (from home)"
+                    a, _, dt = plan((0, 0), sky, self.side.currentText(),
+                                   (home_ha, 0), self.config(), self.moon)
+                    self.target_limit = f"{self.target_minutes(a, dt):.1f} min (from home)"
                 except ValueError:
                     pass
-            self.preview.setText("Set home to preview the move.")
+            self.preview.setText("Moon below 5° minimum altitude." if lunar and alt < 5
+                                 else "Set home to preview the move.")
             return
         if self.offset[0] == 0:
             self.preview.setText("GoTo needs a verified home HA (±90°) in Setup or a star sync.")
             return
         try:
             a, b, dt = plan(
-                self.pos, sky, self.side.currentText(), self.offset, self.config()
+                self.pos, sky, self.side.currentText(), self.offset, self.config(), self.moon
             )
             ra, de = self.config()[:2]
             self.preview.setText(
                 f"Move RA {(a-self.pos[0])/ra:+.2f}°   ·   DEC {(b-self.pos[1])/de:+.2f}°\nApprox. {dt:.0f} s at hardware speed"
             )
             self.goal = a, b
+            self.arrival_delay = dt
+            if lunar:
+                available = body.available(dt, self.side.currentText(), self.goal, self.config())
+                self.preview.setText(
+                    f"Move RA {(a-self.pos[0])/ra:+.2f}°   ·   DEC {(b-self.pos[1])/de:+.2f}°\n"
+                    f"Slew ~{dt:.0f} s   ·   Moon tracking up to {available} min"
+                )
             if self.context_ok:
                 # The planner already accounts for sidereal motion during the slew.
-                self.target_limit = f"{self.ra_minutes(a):.1f} min"
+                self.target_limit = f"{self.target_minutes(a, dt):.1f} min"
         except ValueError as e:
             other = "B" if self.side.currentText() == "A" else "A"
             try:
-                plan(self.pos, sky, other, self.offset, self.config())
+                plan(self.pos, sky, other, self.offset, self.config(), self.moon)
             except ValueError:
                 self.preview.setText(str(e))
             else:
@@ -864,7 +914,9 @@ class Window(QWidget):
     def go(self):
         self.refresh()
         if self.goal and self.confirm(
-            self.preview.text() + "\nIs the full path clear?"
+            self.preview.text() + ("\nKeep the telescope away from the Sun throughout the slew."
+                                   if self.target.currentText() == "Moon" else "")
+            + "\nIs the full path clear?"
         ):
             self.refresh()
             if self.goal:
@@ -930,13 +982,49 @@ class Window(QWidget):
             self.note.setText("Select a valid object above 5° altitude.")
 
     def start(self):
-        ra, _, _, _, limit, _ = self.config()
-        if self.pos[0] + self.minutes.value() * 60 * 360 * ra / DAY > limit * ra:
-            self.note.setText("Session exceeds RA travel. Shorten it or reposition.")
+        if not self.track.isEnabled() or self.state in ("SLEW", "TRACK"):
             return
+        lunar = self.target.currentText() == "Moon"
+        recenter = self.recenter.isChecked()
+        minutes = self.minutes.value()
+        cfg = self.config()
+        ra, de, _, _, limit, _ = cfg
+        origin = tuple(self.pos)
+        delay = 0.0
+        if recenter or lunar:
+            # Recompute after the user's wait, including motion during correction.
+            self.refresh()
+            if self.goal is None:
+                self.note.setText(self.preview.text() or "No valid target for recentering.")
+                return
+            a, b = self.goal
+            if abs(a-origin[0]) > 4*ra or abs(b-origin[1]) > 4*de:
+                self.note.setText("More than 4° from target. Use Go to target first.")
+                return
+            if recenter:
+                origin = self.goal
+                delay = self.arrival_delay
 
-        self.note.setText("Requesting tracking. Wait for TRACK before disconnecting.")
-        self.send(f"T {self.minutes.value()} {self.session_context()}")
+        if lunar:
+            try:
+                cmd = self.moon.command(minutes, self.side.currentText(), origin,
+                                        cfg, self.session_context(), delay)
+            except ValueError as exc:
+                self.note.setText(str(exc))
+                return
+        else:
+            if origin[0] + minutes * 60 * 360 * ra / DAY > limit * ra:
+                self.note.setText("Session exceeds RA travel. Shorten it or reposition.")
+                return
+            cmd = f"T {minutes} {self.session_context()}"
+
+        if recenter and origin != tuple(self.pos):
+            self.sent_goal = origin
+            cmd = f"C {origin[0]} {origin[1]} {cmd}"
+            self.note.setText("Recentering. Stay connected until TRACK appears.")
+        else:
+            self.note.setText("Requesting tracking. Wait for TRACK before disconnecting.")
+        self.send(cmd)
 
     def stop_tracking(self):
         if self.state == "TRACK":

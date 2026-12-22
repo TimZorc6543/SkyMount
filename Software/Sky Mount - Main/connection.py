@@ -84,9 +84,9 @@ class TCP:
         while b"\n" in self.buffer:
             row, self.buffer = self.buffer.split(b"\n", 1)
             parts = row.decode("ascii").split()
-            if len(parts) != 13 or parts[0] != "SKY5":
+            if len(parts) != 13 or parts[0] != "SKY7":
                 raise OSError(
-                    "Expected SKY5. Check network and upload the new SkyMount sketch."
+                    "Expected SKY7. Check network and upload the new SkyMount sketch."
                 )
             _, state, x, y, mv, ra, dec, off, total, remaining, warning, beep, self.chart = parts
             if beep not in ("0", "1"):
@@ -130,10 +130,19 @@ class Demo:
     info = "Demo   ·   no motors connected"
     state = "HOME_REQUIRED"
     x = y = 0
+    after_slew = None
 
     def send(self, command):
         op, *args = command.split()
-        values = list(map(int, args[:1] if op == "T" else args))
+        if op == "C":
+            a, b = map(int, args[:2])
+            if (abs(a-self.x)>4*self.ra or abs(b-self.y)>4*self.de or
+                    abs(a)>self.limit*self.ra or abs(b)>self.dec_limit*self.de):
+                return
+            self.send(f"G {a} {b}")
+            self.after_slew = " ".join(args[2:])
+            return
+        values = list(map(int, args[:1] if op in ("T","L") else args))
         self.poll()
         if op == "BEEP":
             self.minute_beep = bool(values[0])
@@ -147,15 +156,17 @@ class Demo:
             op, values = "G", (0, 0)
         elif op == "J":
             op = "G"
+        self.after_slew = None
         self.start = time.monotonic()
         self.origin = self.x, self.y
-        if op == "T":
+        if op in ("T", "L"):
+            self.lunar = list(map(int, args[2].split(","))) if op=="L" else None
             self.chart = args[1]
             self.total = self.remaining = values[0] * 60
         if op == "HOME":
             self.total = self.remaining = 0
             self.chart = "-"
-            self.ra, _, _, _, self.limit, _ = values
+            self.ra, self.de, _, _, self.limit, self.dec_limit = values
             self.state, self.x, self.y = "IDLE", 0, 0
         elif op == "G":
             self.state = "SLEW"
@@ -164,7 +175,7 @@ class Demo:
                 0.25,
                 slew_seconds(max(abs(a - b) for a, b in zip(values, self.origin))) / 10,
             )
-        elif op == "T":
+        elif op in ("T","L"):
             self.state = "TRACK"
             self.duration = values[0] * 60
         elif op == "ESTOP":
@@ -182,8 +193,21 @@ class Demo:
                 ]
                 if elapsed >= self.duration:
                     self.state = "IDLE"
+                    if self.after_slew:
+                        follow = self.after_slew
+                        self.after_slew = None
+                        self.send(follow)
             else:
                 self.remaining = math.ceil(self.duration - elapsed)
+                if self.lunar is not None:
+                    u = 2*elapsed/self.duration-1
+                    for i, scale in enumerate((self.ra, self.de)):
+                        coeff = self.lunar[i*10:i*10+10]
+                        angle = sum(c*(u**k-(-1)**k) for k,c in enumerate(coeff,1))/1e6
+                        setattr(self, "xy"[i], self.origin[i]+round(angle*scale))
+                    if elapsed >= self.duration:
+                        self.state = "DONE"
+                    return self.state, self.x, self.y
                 self.x = min(
                     self.limit * self.ra,
                     self.origin[0] + int(elapsed * 360 * self.ra / DAY),
@@ -197,4 +221,5 @@ class Demo:
     def close(self):
         self.poll()
         if self.state in ("SLEW", "IDLE"):
+            self.after_slew = None
             self.state = "LINK_LOST"

@@ -159,6 +159,8 @@ class SkyMap(QWidget):
         self.flipped = False
         self.grid = self.fov = True
         self.lines = False
+        self.moon = None
+        self.moon_path = QPainterPath()
         self.focal = 408
         self.roll = 0
         self.site = None
@@ -254,6 +256,10 @@ class SkyMap(QWidget):
         self.invalidate()
 
     def nearest(self, pt):
+        if self.moon is not None and self.moon[0] >= 0:
+            delta = pt - self.place(*self.moon)
+            if math.hypot(delta.x(),delta.y()) <= self.moon_radius()+2:
+                return 0, "Moon", 10
         return min(
             (
                 (math.hypot(pt.x() - x, pt.y() - y), name, mag)
@@ -442,13 +448,26 @@ class SkyMap(QWidget):
         p.setPen(QColor(color))
         p.drawText(box, Qt.AlignCenter, text)
 
+    def moon_radius(self):
+        return max(6, self.size_px * 0.26/90)
+
+    def set_moon(self, position, path):
+        self.moon = position
+        self.moon_path = QPainterPath()
+        for i, (alt, az) in enumerate(path):
+            q = project(alt, az)
+            if i:
+                self.moon_path.lineTo(q)
+            else:
+                self.moon_path.moveTo(q)
+
     def overlays(self, p):
         target = None
         point = None
         if self.target and self.target[0] >= 0:
             target = self.place(*self.target[:2])
             h0, d0 = self.target[3:5]
-            path = tracking_path(h0, d0, self.site[0])
+            path = self.moon_path if self.target[2] == "Moon" else tracking_path(h0, d0, self.site[0])
             transform = QTransform()
             transform.translate(self.origin.x(), self.origin.y())
             transform.scale(self.sky_scale, self.sky_scale)
@@ -503,10 +522,26 @@ class SkyMap(QWidget):
                 p.setPen(QPen(QColor(CYAN), 1.5))
                 p.drawPolygon(frame)
                 p.restore()
+        lunar = self.target is not None and self.target[2] == "Moon"
+        if self.moon is not None and self.moon[0] >= 0:
+            q = self.place(*self.moon)
+            r = self.moon_radius()
+            p.save()
+            p.setPen(QPen(QColor("#ffffff"), 1))
+            p.setBrush(QColor("#e4e6f0"))
+            p.drawEllipse(q, r, r)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#acb5c9"))
+            for dx, dy, size in [(-.32,-.25,.25),(.26,.26,.23),(.38,-.29,.14)]:
+                p.drawEllipse(q+QPointF(dx*r,dy*r), r*size, r*size)
+            p.restore()
+            if not lunar:
+                self.label_at(p,q,"Moon","#e4e6f0", -r-19)
         if target is not None:
             p.setPen(QPen(QColor(RED), 2))
-            p.drawEllipse(target, 9, 9)
-            self.label_at(p, target, self.target[2], RED, -31)
+            radius = self.moon_radius()+3 if lunar else 9
+            p.drawEllipse(target, radius, radius)
+            self.label_at(p, target, self.target[2], RED, -radius-22)
         if point is not None:
             p.setPen(QPen(QColor(GREEN), 1.6))
             p.drawEllipse(point, 5, 5)
