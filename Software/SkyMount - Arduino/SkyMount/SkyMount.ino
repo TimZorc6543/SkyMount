@@ -5,6 +5,7 @@
 #include <WiFiS3.h>
 
 constexpr int RS = 9, RD = 8, DS = 12, DD = 11;
+constexpr uint32_t LINK_TIMEOUT_MS = 2000;
 constexpr long HZ = 24000, MAX_RATE = 6600, ACCEL = 1500;
 constexpr uint32_t DAY_TICKS = 2067938172UL; // 86164.0905 * 24000
 constexpr float LOW_V = 10.9f, VERY_LOW_V = 10.5f, HIGH_V = 13.05f;
@@ -254,7 +255,8 @@ void tick(timer_callback_args_t *) {
   static unsigned watchdog = 0;
   if (++watchdog == 24) {
     watchdog = 0;
-    if (state == SLEW && uint32_t(millis() - lastPing) > 1200)
+    // Only a slew needs the heartbeat. Tracking runs on the local timer.
+    if (state == SLEW && uint32_t(millis() - lastPing) > LINK_TIMEOUT_MS)
       trip(LINK_LOST);
   }
   if (state == TRACK) {
@@ -343,7 +345,7 @@ void report() {
   long a=x,b=y;
   uint32_t left=s==TRACK?(trackingTicks+HZ-1)/HZ:0;
   interrupts();
-  snprintf(out,sizeof(out),"SKY7 %s %ld %ld %ld %d %d %d %lu %lu %d %d %s\n",
+  snprintf(out,sizeof(out),"SKY8 %s %ld %ld %ld %d %d %d %lu %lu %d %d %s\n",
     names[s],a,b,mv,Power::actual[0],Power::actual[1],
     int(Power::released),(unsigned long)totalSeconds,(unsigned long)left,warn,int(minuteBeep),chart);
   client.print(out);
@@ -427,6 +429,13 @@ void command() {
   }
   if (!gotPing || needHold || state >= ESTOP || state == TRACK || state == SLEW ||
       millis() - lastPing > 1000) return;
+  // HOME and manual moves carry an opaque chart suffix. SYNC changes
+  // only this metadata. Never replay a move to recover a connection.
+  char *context = strchr(line, '|');
+  if (context) {
+    *context++ = 0;
+    if (!*context || strlen(context) >= sizeof(chart) || strchr(context, ' ')) return;
+  }
   long a, b, c, d, e, f;
   char extra;
   if (sscanf(line, "HOME %ld %ld %ld %ld %ld %ld %c", &a, &b, &c, &d, &e, &f,
@@ -439,7 +448,7 @@ void command() {
     noInterrupts();
     if (state < ESTOP) {
       totalSeconds=0;
-      strcpy(chart,"-");
+      strcpy(chart, context ? context : "-");
       rx = a;
       ry = b;
       sx = c;
@@ -456,7 +465,12 @@ void command() {
   }
   if (!homed)
     return;
+  if (context && !strcmp(line,"SYNC")) {
+    strcpy(chart, context);
+    return;
+  }
   if (!strcmp(line,"H")) {
+    if (context) strcpy(chart, context);
     slewTo(0,0,'H');
     return;
   }
@@ -464,6 +478,7 @@ void command() {
       sscanf(line+2, "%ld %ld %c", &a, &b, &extra) == 2 && a >= -lx &&
       a <= lx && b >= -ly && b <= ly && labs(a - x) <= 180 * rx &&
       labs(b - y) <= 180 * ry) {
+    if (context) strcpy(chart, context);
     slewTo(a,b,line[0]);
     return;
   }
@@ -618,10 +633,8 @@ void loop() {
   }
   if (session) {
     // Retire half-open sockets even if the laptop vanished without a FIN.
-    if (uint32_t(millis()-(gotPing?lastPing:clientSince))>1200 || !client.connected()) {
-      noInterrupts();
-      if (state==SLEW || (homed && state==IDLE)) trip(LINK_LOST);
-      interrupts();
+    if (uint32_t(millis()-(gotPing?lastPing:clientSince))>LINK_TIMEOUT_MS || !client.connected()) {
+      // Keep alignment. The ISR enforces the slew deadline even without a socket.
       client.stop();
       session = false;
     } else {

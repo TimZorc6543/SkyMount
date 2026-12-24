@@ -82,8 +82,8 @@ def pose(ha, dec, side):
 def plan(position, sky, side, offsets, cfg, moon=None):
     """Predict arrival HA using the sketch's cruise rate and ramp."""
     ha, dec, alt, _ = sky
-    if not alt >= 5:
-        raise ValueError("Target below the 5° minimum altitude.")
+    if not alt >= 1:
+        raise ValueError("Target below the 1° minimum altitude.")
     x, y = position
     ra, de, _, _, lr, ld = cfg
     delay = 0
@@ -96,8 +96,8 @@ def plan(position, sky, side, offsets, cfg, moon=None):
         a, b = round(wrap(h - offsets[0]) * ra), round((d - offsets[1]) * de)
         n = max(abs(a - x), abs(b - y))
         delay = slew_seconds(n)
-    if moon is not None and moon.at(delay)[2] < 5:
-        raise ValueError("Moon below 5° at arrival.")
+    if moon is not None and moon.at(delay)[2] < 1:
+        raise ValueError("Moon below 1° at arrival.")
     if abs(a) > lr * ra or abs(b) > ld * de:
         raise ValueError("Outside travel limits. Check side and home angle.")
     if abs(a - x) > 180 * ra or abs(b - y) > 180 * de:
@@ -188,8 +188,8 @@ class Moon:
         lat = np.deg2rad(self.site[0])
         up = (np.sin(lat)*np.sin(np.deg2rad(d)) +
               np.cos(lat)*np.cos(np.deg2rad(d))*np.cos(np.deg2rad(h)))
-        if np.min(up) < np.sin(np.deg2rad(5)):
-            raise ValueError("Moon below 5° during this session. Shorten it or wait.")
+        if np.min(up) < np.sin(np.deg2rad(1)):
+            raise ValueError("Moon below 1° during this session. Shorten it or wait.")
         moves = [h-h[0], (d-d[0])*(1 if side == "A" else -1)]
         values = []
         # The R4 expands this compact curve to one pair of step counts per minute.

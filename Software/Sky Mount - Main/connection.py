@@ -1,6 +1,7 @@
 """Local TCP/IP link. No Raspberry Pi or internet service."""
 
 import socket
+import select
 import math
 import time
 from sky import DAY, slew_seconds
@@ -54,24 +55,61 @@ class TCP:
         addr = IPv4Address(host.strip())
         if not addr.is_private or addr.is_multicast or addr.is_unspecified:
             raise ValueError("Enter a local IPv4 address.")
-        self.sock = socket.create_connection((str(addr), 5000), timeout=2)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.sock.settimeout(0.08)
+        self.address = (str(addr), 5000)
         self.gauge = BatteryEstimate()
-        self.buffer = b""
+        self.sock = None
         self.last = time.monotonic()
+        self.retry_at = 0
+        self.reconnecting = False
         self.valid = False
 
     def send(self, cmd):
+        if self.sock is None or self.connecting:
+            raise OSError("No active connection. Command not delivered.")
         self.sock.sendall((cmd + "\n").encode("ascii"))
 
-    def poll(self):
-        import select
+    def retry(self):
+        self.close()
+        self.reconnecting = True
+        self.retry_at = time.monotonic() + 0.3
 
-        if time.monotonic() - self.last > (1.1 if self.valid else 4.0):
-            raise OSError(
-                "R4 status unavailable. Tracking may still be running. Reconnect to check."
-            )
+    def poll(self):
+        # The GUI calls this every 150 ms. Only status probes are retried.
+        now = time.monotonic()
+        if now - self.last >= 15:
+            raise OSError("R4 offline. Tracking may continue. Reconnect to check.")
+        if now - self.last > (1.1 if self.valid else 4):
+            self.reconnecting = True
+        if now < self.retry_at:
+            return None
+        try:
+            if self.sock is None:
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.connecting = True
+                self.sock.setblocking(False)
+                self.sock.connect_ex(self.address)
+                self.deadline = now + 5
+                self.buffer = b""
+            if self.connecting:
+                _, writable, failed = select.select([], [self.sock], [self.sock], 0)
+                if failed or now >= self.deadline:
+                    raise OSError("R4 connection failed")
+                if not writable:
+                    return None
+                if self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    raise OSError("R4 refused connection")
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.sock.settimeout(0.2)
+                self.connecting = False
+                self.deadline = now + 3
+            if now >= self.deadline:
+                raise OSError("No fresh status")
+            return self._status()
+        except OSError:
+            self.retry()
+            return None
+
+    def _status(self):
         self.send("P")
         reply = None
         if select.select([self.sock], [], [], 0)[0]:
@@ -80,13 +118,13 @@ class TCP:
                 raise OSError("R4 offline. Reconnect to check the running session.")
             self.buffer += data
             if len(self.buffer) > 8192:
-                raise OSError("Invalid R4 stream.")
+                raise ValueError("Invalid R4 stream.")
         while b"\n" in self.buffer:
             row, self.buffer = self.buffer.split(b"\n", 1)
             parts = row.decode("ascii").split()
-            if len(parts) != 13 or parts[0] != "SKY7":
-                raise OSError(
-                    "Expected SKY7. Check network and upload the new SkyMount sketch."
+            if len(parts) != 13 or parts[0] != "SKY8":
+                raise ValueError(
+                    "Expected SKY8. Check network and upload the new SkyMount sketch."
                 )
             _, state, x, y, mv, ra, dec, off, total, remaining, warning, beep, self.chart = parts
             if beep not in ("0", "1"):
@@ -101,6 +139,8 @@ class TCP:
                 raise ValueError("Invalid session timer")
             self.valid = True
             self.last = time.monotonic()
+            self.deadline = self.last + 3
+            self.reconnecting = False
             power = f"RA {ra} / DEC {dec} mA RMS" if int(ra) else "Hardware current"
             if off == "1":
                 power = power.split(" /")[0] + " · DEC off"
@@ -116,11 +156,14 @@ class TCP:
 
     def close(self):
         # Detach only. STOP and ESTOP are explicit user commands.
+        if self.sock is None:
+            return
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         self.sock.close()
+        self.sock = None
 
 
 class Demo:

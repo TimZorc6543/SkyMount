@@ -582,29 +582,44 @@ class Window(QWidget):
         if not self.link:
             return
         try:
+            if isinstance(self.link, TCP):
+                if self.state in ("CONNECTING", "RECONNECTING") and cmd != "ESTOP":
+                    return
+                if cmd in ("H", "SYNC") or cmd.startswith(("HOME ", "G ", "J ")):
+                    cmd += "|" + self.session_context()
             self.link.send(cmd)
             if not cmd.startswith("BEEP "):
                 self.pending = time.monotonic() + 0.45
             self.tick()
-        except (ValueError, OSError) as e:
+        except OSError:
+            if isinstance(self.link, TCP):
+                self.link.retry()
+                self.tick()
+                self.note.setText("Command unconfirmed. Verify motion. No automatic resend.")
+        except ValueError as e:
             self.drop(str(e))
 
     def tick(self):
         if self.link:
             try:
                 reply = self.link.poll()
+                if not reply and getattr(self.link, "reconnecting", False):
+                    if self.state != "RECONNECTING":
+                        self.state = "RECONNECTING"
+                        self.note.setText("Waiting for fresh R4 status. Tracking may continue.")
                 if reply:
                     previous = self.state
                     self.state, *self.pos = reply
                     if previous != self.state:
-                        if previous == "CONNECTING" and self.state in (
-                            "TRACK",
-                            "DONE",
-                            "STOPPED",
-                            "LIMIT",
+                        restoring = previous in ("CONNECTING", "RECONNECTING")
+                        if restoring and (
+                            (isinstance(self.link, TCP) and self.state in ("IDLE", "SLEW"))
+                            or self.state in ("TRACK", "DONE", "STOPPED", "LIMIT")
                         ):
                             try:
                                 self.restore_context()
+                                self.context_ok = True
+                                self.note.setText("Controller position and alignment restored.")
                             except (
                                 ValueError,
                                 TypeError,
@@ -619,7 +634,6 @@ class Window(QWidget):
                                 "Autonomous tracking. Disconnect leaves tracking running. Use Stop tracking to end it."
                             )
                         if self.state == "IDLE":
-                            self.context_ok = True
                             if previous in ("SLEW", "TRACK") and not any(self.pos):
                                 self.note.setText("At registered home by step count. Verify the physical marks.")
                         if not self.context_ok:
@@ -659,6 +673,7 @@ class Window(QWidget):
                 self.drop(str(e))
                 return
         connected = bool(self.link)
+        waiting = self.state in ("CONNECTING", "RECONNECTING")
         active = self.state in ("TRACK", "SLEW")
         fault = self.state in ("ESTOP", "DRIVER", "TIMER", "LINK_LOST")
         power_text = self.link.info if connected else "SkyMount   ·   TCP 5000"
@@ -675,11 +690,11 @@ class Window(QWidget):
         self.warning.setVisible(bool(warning))
         self.warning.setText(warning + "   •   Check the pack. No automatic battery cutoff." if warning else "")
         self.link_status.setText(
-            "Connected"
-            if connected and self.state != "CONNECTING"
+            "RECONNECTING" if self.state == "RECONNECTING" else "Connected"
+            if connected and not waiting
             else "Connecting…" if connected else "Offline"
         )
-        self.minute_beep.setEnabled(connected and self.state != "CONNECTING")
+        self.minute_beep.setEnabled(connected and not waiting)
         self.minute_beep.setChecked(bool(connected and self.link.minute_beep))
         self.recenter.setEnabled(not active)
         self.normal.setVisible(self.state == "TRACK")
@@ -692,7 +707,7 @@ class Window(QWidget):
             connected
             and not active
             and not fault
-            and self.state != "CONNECTING"
+            and not waiting
             and time.monotonic() > self.pending
         )
         ready = idle and self.context_ok and self.state != "HOME_REQUIRED"
@@ -718,7 +733,7 @@ class Window(QWidget):
             connected
             and self.context_ok
             and not fault
-            and self.state not in ("HOME_REQUIRED", "CONNECTING")
+            and self.state not in ("HOME_REQUIRED", "CONNECTING", "RECONNECTING")
         )
         aligned = self.offset[0] != 0
         self.map.mount = (
@@ -837,7 +852,7 @@ class Window(QWidget):
                     self.target_limit = f"{self.target_minutes(a, dt):.1f} min (from home)"
                 except ValueError:
                     pass
-            self.preview.setText("Moon below 5° minimum altitude." if lunar and alt < 5
+            self.preview.setText("Moon below 1° minimum altitude." if lunar and alt < 1
                                  else "Set home to preview the move.")
             return
         if self.offset[0] == 0:
@@ -892,6 +907,7 @@ class Window(QWidget):
             self.note.setText(
                 "Check direction with small jogs. Center a known star before syncing."
             )
+            self.context_ok = True
             self.send("HOME " + " ".join(map(str, self.config())))
             self.refresh()
 
@@ -965,7 +981,7 @@ class Window(QWidget):
             return
         try:
             h, d, alt, _ = self.observe()
-            if not alt >= 5:
+            if not alt >= 1:
                 raise ValueError()
             a, b = pose(h, d, self.side.currentText())
             ra, de = self.config()[:2]
@@ -977,9 +993,11 @@ class Window(QWidget):
             self.note.setText(
                 f"Session sync applied. RA offset {self.offset[0]:+.3f}°   DEC offset {self.offset[1]:+.3f}°"
             )
+            if isinstance(self.link, TCP):
+                self.send("SYNC")
             self.refresh()
         except (ValueError, TypeError):
-            self.note.setText("Select a valid object above 5° altitude.")
+            self.note.setText("Select a valid object above 1° altitude.")
 
     def start(self):
         if not self.track.isEnabled() or self.state in ("SLEW", "TRACK"):
