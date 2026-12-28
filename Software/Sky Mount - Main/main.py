@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from skymap import SkyMap
+from polar import Polar
 from connection import Demo, TCP
 from sky import Moon, CATALOG, matches, DETAILS, observe, plan, pose, wrap, DAY
 
@@ -318,6 +319,8 @@ class Window(QWidget):
         self.side.currentTextChanged.connect(self.refresh)
         for w in (self.ra, self.dec):
             w.textChanged.connect(self.refresh)
+        self.polar = Polar(self)
+        self.tabs.insertTab(1,self.polar,"Polar alignment")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(150)
@@ -509,6 +512,7 @@ class Window(QWidget):
             or type(roll) != int
         ):
             raise ValueError("Invalid session description")
+        self.site_conflict = tuple(fields[:3]) != getattr(self,"local_site",tuple(fields[:3]))
         for field, v in zip(self.fields, fields):
             field.blockSignals(True)
             field.setValue(v)
@@ -549,6 +553,8 @@ class Window(QWidget):
                 self.link = self.demo
             self.context_ok = True
             self.sent_goal = None
+            self.local_site = tuple(f.value() for f in self.fields[:3])
+            self.site_conflict = False
             self.state = "CONNECTING"
             self.reset_sync()
             self.note.setText("Reading controller status…")
@@ -558,6 +564,11 @@ class Window(QWidget):
             self.drop(str(e))
 
     def drop(self, msg):
+        self.polar.invalidate()
+        if getattr(self,"site_conflict",False):
+            self.site_conflict=False
+            for field,value in zip(self.fields,self.local_site):
+                field.setValue(value)
         if self.link:
             try:
                 self.link.close()
@@ -573,6 +584,7 @@ class Window(QWidget):
         self.tick()
 
     def closeEvent(self, event):
+        self.polar.close_windows()
         self.map.timer.stop()
         self.map.pool.shutdown(wait=False, cancel_futures=True)
         self.drop("Closed")
@@ -711,6 +723,10 @@ class Window(QWidget):
             and time.monotonic() > self.pending
         )
         ready = idle and self.context_ok and self.state != "HOME_REQUIRED"
+        conflict=getattr(self,'site_conflict',False)
+        self.polar.update_state(ready and not conflict)
+        if conflict:
+            self.polar.info.setText("Controller location differs. Verify the site and physical home before using Set home.")
         self.settings.setEnabled(not connected)
         self.port.setEnabled(not connected)
         self.ip.setEnabled(not connected and self.port.currentIndex() == 1)
@@ -776,6 +792,7 @@ class Window(QWidget):
         self.status.setText(
             self.port.currentText() + "   /   " + self.state.replace("_", " ") + extra
         )
+
 
     def select(self, name):
         kind, mag = DETAILS.get(name, ("ICRS" if name else "No results", ""))
@@ -903,6 +920,11 @@ class Window(QWidget):
         if self.confirm(
             "Is the counterweight down and DEC at +90°?\nCheck clearance and driver directions. This registers the current pose and resets sync."
         ):
+            self.polar.invalidate()
+            if getattr(self,"site_conflict",False):
+                for field,value in zip(self.fields,self.local_site):
+                    field.setValue(value)
+                self.site_conflict=False
             self.reset_sync()
             self.note.setText(
                 "Check direction with small jogs. Center a known star before syncing."
