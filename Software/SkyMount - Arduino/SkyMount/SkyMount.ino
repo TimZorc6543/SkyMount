@@ -5,6 +5,7 @@
 #include <WiFiS3.h>
 
 constexpr int RS = 9, RD = 8, DS = 12, DD = 11;
+constexpr uint32_t LINK_TIMEOUT_MS = 2000;
 constexpr long HZ = 24000, MAX_RATE = 6600, ACCEL = 1500;
 constexpr uint32_t DAY_TICKS = 2067938172UL; // 86164.0905 * 24000
 constexpr float LOW_V = 10.9f, VERY_LOW_V = 10.5f, HIGH_V = 13.05f;
@@ -53,7 +54,7 @@ int batteryStatus() {
   uint32_t sample = lastADC;
   return !sample || uint32_t(millis() - sample) > 500 ? 2 : warning;
 }
-char line[400];
+char line[640];
 int used = 0;
 bool bad = false;
 
@@ -139,7 +140,8 @@ void startupLights() {
 }
 
 bool minuteBeep = true;
-uint32_t minuteMark = 0;
+volatile uint32_t minuteMark = 0;
+volatile bool trackAfterSlew = false, releaseAfterSlew = false;
 volatile uint8_t arrivalCue = 0, eventCue = 0;
 
 // Called in the timer or with interrupts masked. Keep holding torque on a
@@ -149,6 +151,7 @@ void trip(State reason) {
     return;
   eventCue = reason == LINK_LOST ? (state == SLEW ? 33 : 0) :
              reason == ESTOP ? 35 : 12;
+  trackAfterSlew = releaseAfterSlew = false;
   state = reason;
   homed = false;
   needHold = false;
@@ -173,14 +176,91 @@ void pulse(bool ra, bool dec) {
   if (dec)
     digitalWrite(DS, LOW);
 }
+// Lunar tracking: each segment covers one minute. Fit decoding and validation
+// happen before enabling motion. The ISR uses only integer pulse accumulators.
+constexpr long MINUTE_TICKS = HZ * 60L;
+int16_t moonRA[720], moonDEC[720];
+volatile bool lunar = false;
+long moonIndex, moonTicks, moonAX, moonAY;
+
+double lunarValue(const long *coeff, double u) {
+  double v = 0;
+  for (int i=9; i>=0; --i) v = (v + coeff[i]) * u;
+  return v / 1000000.0;
+}
+
+bool lunarPlan(char *data, long minutes, long startX, long startY) {
+  long coeff[20];
+  for (int i=0; i<20; ++i) {
+    char *end;
+    coeff[i] = strtol(data, &end, 10);
+    if (end == data || *end != (i==19 ? 0 : ',') ||
+        coeff[i] < -200000000L || coeff[i] > 200000000L) return false;
+    data = end + 1;
+  }
+  double h0=lunarValue(coeff,-1), d0=lunarValue(coeff+10,-1);
+  long prevA=0, prevB=0;
+  for (long i=0; i<minutes; ++i) {
+    double u = 2.0*(i+1)/minutes - 1;
+    double h=lunarValue(coeff,u)-h0, d=lunarValue(coeff+10,u)-d0;
+    if (fabs(h)>360 || fabs(d)>30) return false;
+    long a=lround(h*rx), b=lround(d*ry);
+    long da=a-prevA, db=b-prevB;
+    if (da<0 || da>30000 || da>rx*0.30+1 || labs(db)>ry*0.025+1 ||
+        startX+a>lx || startX+a < -lx || startY+b>ly || startY+b < -ly) return false;
+    moonRA[i]=da;
+    moonDEC[i]=db;
+    prevA=a;
+    prevB=b;
+  }
+  moonIndex=0;
+  moonTicks=0;
+  return true;
+}
+
+void lunarTick() {
+  long a=moonRA[moonIndex], b=moonDEC[moonIndex];
+  if (!moonTicks) {
+    digitalWrite(DD, b*sy > 0);
+    moonAX=moonAY=MINUTE_TICKS/2;
+  }
+  moonAX+=a;
+  moonAY+=labs(b);
+  bool stepA=moonAX>=MINUTE_TICKS, stepB=moonAY>=MINUTE_TICKS;
+  if (stepA || stepB) {
+    if ((stepA && x>=lx) || (stepB && (b>0 ? y>=ly : y<=-ly))) {
+      finish(LIMIT);
+      return;
+    }
+    pulse(stepA,stepB);
+    if (stepA) { moonAX-=MINUTE_TICKS; ++x; }
+    if (stepB) { moonAY-=MINUTE_TICKS; y+=(b>0 ? 1 : -1); }
+  }
+  if (++moonTicks==MINUTE_TICKS) { ++moonIndex; moonTicks=0; }
+  if (--trackingTicks==0) finish(DONE);
+}
+
+// Start the timer at arrival. Called from the ISR or with interrupts masked.
+void startFollowing() {
+  digitalWrite(RD, sx > 0);
+  phase = 0;
+  minuteMark = millis();
+  releaseAfterSlew = trackAfterSlew && !lunar;
+  trackAfterSlew = false;
+  state = TRACK;
+  eventCue = 16;
+}
+
 void tick(timer_callback_args_t *) {
   static unsigned watchdog = 0;
   if (++watchdog == 24) {
     watchdog = 0;
-    if (state == SLEW && uint32_t(millis() - lastPing) > 1200)
+    // Only a slew needs the heartbeat. Tracking runs on the local timer.
+    if (state == SLEW && uint32_t(millis() - lastPing) > LINK_TIMEOUT_MS)
       trip(LINK_LOST);
   }
   if (state == TRACK) {
+    if (lunar) { lunarTick(); return; }
     phase += 360UL * rx;
     if (phase >= DAY_TICKS) {
       phase -= DAY_TICKS;
@@ -229,8 +309,10 @@ void tick(timer_callback_args_t *) {
     ay -= total;
     y += dy;
   }
-  if (++count == total)
-    finish(IDLE);
+  if (++count == total) {
+    if (trackAfterSlew) startFollowing();
+    else finish(IDLE);
+  }
 }
 void alarm(State why) {
   noInterrupts();
@@ -263,7 +345,7 @@ void report() {
   long a=x,b=y;
   uint32_t left=s==TRACK?(trackingTicks+HZ-1)/HZ:0;
   interrupts();
-  snprintf(out,sizeof(out),"SKY5 %s %ld %ld %ld %d %d %d %lu %lu %d %d %s\n",
+  snprintf(out,sizeof(out),"SKY8 %s %ld %ld %ld %d %d %d %lu %lu %d %d %s\n",
     names[s],a,b,mv,Power::actual[0],Power::actual[1],
     int(Power::released),(unsigned long)totalSeconds,(unsigned long)left,warn,int(minuteBeep),chart);
   client.print(out);
@@ -302,8 +384,10 @@ void slewTo(long a, long b, char op) {
     speed2 = 80;
     braking = false;
     noInterrupts();
-    if (homed)
+    if (homed) {
+      trackAfterSlew = op == 'C';
       state = SLEW;
+    }
     interrupts();
     buzzer.play(7);
  }
@@ -345,6 +429,13 @@ void command() {
   }
   if (!gotPing || needHold || state >= ESTOP || state == TRACK || state == SLEW ||
       millis() - lastPing > 1000) return;
+  // HOME and manual moves carry an opaque chart suffix. SYNC changes
+  // only this metadata. Never replay a move to recover a connection.
+  char *context = strchr(line, '|');
+  if (context) {
+    *context++ = 0;
+    if (!*context || strlen(context) >= sizeof(chart) || strchr(context, ' ')) return;
+  }
   long a, b, c, d, e, f;
   char extra;
   if (sscanf(line, "HOME %ld %ld %ld %ld %ld %ld %c", &a, &b, &c, &d, &e, &f,
@@ -357,7 +448,7 @@ void command() {
     noInterrupts();
     if (state < ESTOP) {
       totalSeconds=0;
-      strcpy(chart,"-");
+      strcpy(chart, context ? context : "-");
       rx = a;
       ry = b;
       sx = c;
@@ -374,7 +465,12 @@ void command() {
   }
   if (!homed)
     return;
+  if (context && !strcmp(line,"SYNC")) {
+    strcpy(chart, context);
+    return;
+  }
   if (!strcmp(line,"H")) {
+    if (context) strcpy(chart, context);
     slewTo(0,0,'H');
     return;
   }
@@ -382,30 +478,52 @@ void command() {
       sscanf(line+2, "%ld %ld %c", &a, &b, &extra) == 2 && a >= -lx &&
       a <= lx && b >= -ly && b <= ly && labs(a - x) <= 180 * rx &&
       labs(b - y) <= 180 * ry) {
+    if (context) strcpy(chart, context);
     slewTo(a,b,line[0]);
     return;
   }
-  if (!strncmp(line,"T ",2)) {
+  // C <absolute RA steps> <absolute DEC steps> <T or L command>.
+  // Check the entire session before allowing any correction to begin.
+  char *request = line;
+  long startX=x, startY=y;
+  if (!strncmp(line,"C ",2)) {
     char *tail;
-    a=strtol(line+2,&tail,10);
-    if(a<1 || a>720 || *tail!=' ' || x>=lx) return;
+    startX=strtol(line+2,&tail,10);
+    if (tail==line+2 || *tail!=' ') return;
+    char *second=tail+1;
+    startY=strtol(second,&tail,10);
+    if (tail==second || *tail!=' ') return;
+    request=tail+1;
+    if (startX < -lx || startX > lx || startY < -ly || startY > ly ||
+        labs(startX-x)>4L*rx || labs(startY-y)>4L*ry) return;
+  }
+  if (!strncmp(request,"T ",2) || !strncmp(request,"L ",2)) {
+    bool moonCommand = request[0]=='L';
+    char *tail;
+    a=strtol(request+2,&tail,10);
+    if(a<1 || a>720 || *tail!=' ' || startX>=lx) return;
     ++tail;
+    if (moonCommand) {
+      char *data = strchr(tail,' ');
+      if (!data) return;
+      *data++=0;
+      if (!lunarPlan(data,a,startX,startY)) return;
+    }
     size_t len=strlen(tail);
     if(!len || len>=sizeof(chart) || strchr(tail,' ')) return;
-    if((double)(lx-x) < (double)a*60*360*rx/86164.0905) return;
+    if(!moonCommand && (double)(lx-startX) < (double)a*60*360*rx/86164.0905) return;
     strcpy(chart,tail);
     totalSeconds=a*60UL;
-    if (!powerMode(Power::FOLLOW))
-      return;
-    digitalWrite(RD, sx > 0);
-    phase = 0;
+    lunar = moonCommand;
     trackingTicks = a * 60UL * HZ;
-    minuteMark = millis();
+    if (startX!=x || startY!=y) {
+      slewTo(startX,startY,'C');
+      return;
+    }
+    if (!powerMode(moonCommand ? Power::MOVE : Power::FOLLOW)) return;
     noInterrupts();
-    if (homed)
-      state = TRACK;
+    if (homed) startFollowing();
     interrupts();
-    if (state == TRACK) buzzer.play(16);
     return;
   }
   alarm(ESTOP);
@@ -493,6 +611,11 @@ void setup() {
   server.begin();
 }
 void loop() {
+  // Keep UART/power configuration outside the motion interrupt.
+  if (releaseAfterSlew) {
+    releaseAfterSlew = false;
+    if (state == TRACK && !lunar) powerMode(Power::FOLLOW);
+  }
   if (needHold) {
     needHold = false;
     if (state < ESTOP)
@@ -510,10 +633,8 @@ void loop() {
   }
   if (session) {
     // Retire half-open sockets even if the laptop vanished without a FIN.
-    if (uint32_t(millis()-(gotPing?lastPing:clientSince))>1200 || !client.connected()) {
-      noInterrupts();
-      if (state==SLEW || (homed && state==IDLE)) trip(LINK_LOST);
-      interrupts();
+    if (uint32_t(millis()-(gotPing?lastPing:clientSince))>LINK_TIMEOUT_MS || !client.connected()) {
+      // Keep alignment. The ISR enforces the slew deadline even without a socket.
       client.stop();
       session = false;
     } else {

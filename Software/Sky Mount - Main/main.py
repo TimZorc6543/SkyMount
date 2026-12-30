@@ -31,8 +31,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from skymap import SkyMap
+from polar import Polar
 from connection import Demo, TCP
-from sky import CATALOG, matches, DETAILS, observe, plan, pose, wrap, DAY
+from sky import Moon, CATALOG, matches, DETAILS, observe, plan, pose, wrap, DAY
 
 SETTINGS = Path.home() / ".attm-sky2.json"
 FIELDS = [
@@ -277,6 +278,12 @@ class Window(QWidget):
             "A single tracking session is limited to 720 minutes."
         )
 
+        self.recenter = QCheckBox("Recenter before tracking")
+        self.recenter.setChecked(True)
+        self.recenter.setToolTip(
+            "Correct up to 4° per axis before tracking. Uncheck to keep manual framing."
+        )
+        t.addWidget(self.recenter)
         self.track = button("Start tracking", self.start, "primary")
         self.setup_page()
         self.status = label("", "data")
@@ -312,6 +319,8 @@ class Window(QWidget):
         self.side.currentTextChanged.connect(self.refresh)
         for w in (self.ra, self.dec):
             w.textChanged.connect(self.refresh)
+        self.polar = Polar(self)
+        self.tabs.insertTab(1,self.polar,"Polar alignment")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(150)
@@ -503,6 +512,7 @@ class Window(QWidget):
             or type(roll) != int
         ):
             raise ValueError("Invalid session description")
+        self.site_conflict = tuple(fields[:3]) != getattr(self,"local_site",tuple(fields[:3]))
         for field, v in zip(self.fields, fields):
             field.blockSignals(True)
             field.setValue(v)
@@ -543,6 +553,8 @@ class Window(QWidget):
                 self.link = self.demo
             self.context_ok = True
             self.sent_goal = None
+            self.local_site = tuple(f.value() for f in self.fields[:3])
+            self.site_conflict = False
             self.state = "CONNECTING"
             self.reset_sync()
             self.note.setText("Reading controller status…")
@@ -552,6 +564,11 @@ class Window(QWidget):
             self.drop(str(e))
 
     def drop(self, msg):
+        self.polar.invalidate()
+        if getattr(self,"site_conflict",False):
+            self.site_conflict=False
+            for field,value in zip(self.fields,self.local_site):
+                field.setValue(value)
         if self.link:
             try:
                 self.link.close()
@@ -567,6 +584,7 @@ class Window(QWidget):
         self.tick()
 
     def closeEvent(self, event):
+        self.polar.close_windows()
         self.map.timer.stop()
         self.map.pool.shutdown(wait=False, cancel_futures=True)
         self.drop("Closed")
@@ -576,29 +594,44 @@ class Window(QWidget):
         if not self.link:
             return
         try:
+            if isinstance(self.link, TCP):
+                if self.state in ("CONNECTING", "RECONNECTING") and cmd != "ESTOP":
+                    return
+                if cmd in ("H", "SYNC") or cmd.startswith(("HOME ", "G ", "J ")):
+                    cmd += "|" + self.session_context()
             self.link.send(cmd)
             if not cmd.startswith("BEEP "):
                 self.pending = time.monotonic() + 0.45
             self.tick()
-        except (ValueError, OSError) as e:
+        except OSError:
+            if isinstance(self.link, TCP):
+                self.link.retry()
+                self.tick()
+                self.note.setText("Command unconfirmed. Verify motion. No automatic resend.")
+        except ValueError as e:
             self.drop(str(e))
 
     def tick(self):
         if self.link:
             try:
                 reply = self.link.poll()
+                if not reply and getattr(self.link, "reconnecting", False):
+                    if self.state != "RECONNECTING":
+                        self.state = "RECONNECTING"
+                        self.note.setText("Waiting for fresh R4 status. Tracking may continue.")
                 if reply:
                     previous = self.state
                     self.state, *self.pos = reply
                     if previous != self.state:
-                        if previous == "CONNECTING" and self.state in (
-                            "TRACK",
-                            "DONE",
-                            "STOPPED",
-                            "LIMIT",
+                        restoring = previous in ("CONNECTING", "RECONNECTING")
+                        if restoring and (
+                            (isinstance(self.link, TCP) and self.state in ("IDLE", "SLEW"))
+                            or self.state in ("TRACK", "DONE", "STOPPED", "LIMIT")
                         ):
                             try:
                                 self.restore_context()
+                                self.context_ok = True
+                                self.note.setText("Controller position and alignment restored.")
                             except (
                                 ValueError,
                                 TypeError,
@@ -613,7 +646,6 @@ class Window(QWidget):
                                 "Autonomous tracking. Disconnect leaves tracking running. Use Stop tracking to end it."
                             )
                         if self.state == "IDLE":
-                            self.context_ok = True
                             if previous in ("SLEW", "TRACK") and not any(self.pos):
                                 self.note.setText("At registered home by step count. Verify the physical marks.")
                         if not self.context_ok:
@@ -653,6 +685,7 @@ class Window(QWidget):
                 self.drop(str(e))
                 return
         connected = bool(self.link)
+        waiting = self.state in ("CONNECTING", "RECONNECTING")
         active = self.state in ("TRACK", "SLEW")
         fault = self.state in ("ESTOP", "DRIVER", "TIMER", "LINK_LOST")
         power_text = self.link.info if connected else "SkyMount   ·   TCP 5000"
@@ -669,12 +702,13 @@ class Window(QWidget):
         self.warning.setVisible(bool(warning))
         self.warning.setText(warning + "   •   Check the pack. No automatic battery cutoff." if warning else "")
         self.link_status.setText(
-            "Connected"
-            if connected and self.state != "CONNECTING"
+            "RECONNECTING" if self.state == "RECONNECTING" else "Connected"
+            if connected and not waiting
             else "Connecting…" if connected else "Offline"
         )
-        self.minute_beep.setEnabled(connected and self.state != "CONNECTING")
+        self.minute_beep.setEnabled(connected and not waiting)
         self.minute_beep.setChecked(bool(connected and self.link.minute_beep))
+        self.recenter.setEnabled(not active)
         self.normal.setVisible(self.state == "TRACK")
         self.track.setVisible(self.state != "TRACK")
         self.normal.setEnabled(self.state == "TRACK" and time.monotonic() > self.pending)
@@ -685,10 +719,14 @@ class Window(QWidget):
             connected
             and not active
             and not fault
-            and self.state != "CONNECTING"
+            and not waiting
             and time.monotonic() > self.pending
         )
         ready = idle and self.context_ok and self.state != "HOME_REQUIRED"
+        conflict=getattr(self,'site_conflict',False)
+        self.polar.update_state(ready and not conflict)
+        if conflict:
+            self.polar.info.setText("Controller location differs. Verify the site and physical home before using Set home.")
         self.settings.setEnabled(not connected)
         self.port.setEnabled(not connected)
         self.ip.setEnabled(not connected and self.port.currentIndex() == 1)
@@ -705,13 +743,13 @@ class Window(QWidget):
         for w in [self.target, self.side, self.ra, self.dec, self.minutes]:
             w.setEnabled(not active)
         self.stopbtn.setEnabled(connected)
-        ra, de = self.config()[:2]
+        ra, de, _, _, limit, _ = self.config()
         x, y = self.pos
         known = (
             connected
             and self.context_ok
             and not fault
-            and self.state not in ("HOME_REQUIRED", "CONNECTING")
+            and self.state not in ("HOME_REQUIRED", "CONNECTING", "RECONNECTING")
         )
         aligned = self.offset[0] != 0
         self.map.mount = (
@@ -735,9 +773,15 @@ class Window(QWidget):
             if known
             else "RA   —       DEC   —"
         )
+        lunar = self.target.currentText()=="Moon"
+        self.track.setText("Track Moon" if lunar else "Start tracking")
         remain = self.ra_minutes(x)
+        rate = f"{360*ra/DAY:.3f} pulses/s"
+        if self.state == "TRACK" and lunar and self.moon is not None:
+            remain = self.moon.minutes_left(limit-x/ra)
+            rate = "Moon · RA + DEC"
         self.rate.setText(
-            f"{360*ra/DAY:.3f} pulses/s   ·   Mount RA limit {remain:.1f} min   ·   Target RA limit {self.target_limit}"
+            f"{rate}   ·   Mount RA limit {remain:.1f} min   ·   Target RA limit {self.target_limit}"
             if known
             else f"Mount RA limit —   ·   Target RA limit {self.target_limit}"
         )
@@ -748,6 +792,7 @@ class Window(QWidget):
         self.status.setText(
             self.port.currentText() + "   /   " + self.state.replace("_", " ") + extra
         )
+
 
     def select(self, name):
         kind, mag = DETAILS.get(name, ("ICRS" if name else "No results", ""))
@@ -761,6 +806,8 @@ class Window(QWidget):
         self.refresh()
 
     def observe(self):
+        if self.target.currentText() == "Moon":
+            return Moon(tuple(w.value() for w in self.fields[:3])).at()
         return observe(
             self.ra.text(), self.dec.text(), *(w.value() for w in self.fields[:3])
         )
@@ -769,14 +816,41 @@ class Window(QWidget):
         ra, _, _, _, limit, _ = self.config()
         return max(0, limit * ra - steps) * DAY / (360 * ra * 60)
 
+    def target_minutes(self, steps, delay):
+        if self.moon is None:
+            return self.ra_minutes(steps)
+        ra, _, _, _, limit, _ = self.config()
+        return self.moon.minutes_left(limit-steps/ra, delay)
+
     def refresh(self, *args):
         self.goal = None
         self.target_limit = "—"
         self.map.set_site(tuple(w.value() for w in self.fields[:3]))
         self.map.target = None
         self.map.update()
+        lunar = self.target.currentText() == "Moon"
+        self.moon = None
         try:
-            sky = self.observe()
+            body = Moon(self.map.site)
+            data = body.at()
+            self.map.set_moon(data[2:], body.path() if lunar and data[2]>=0 else [])
+            if lunar:
+                self.moon = body
+        except Exception:
+            self.map.set_moon(None, [])
+        try:
+            if lunar:
+                if self.moon is None:
+                    self.skydata.setText("Moon position unavailable")
+                    self.preview.setText("Check the clock and observing site.")
+                    return
+                sky = data
+                for field, value in zip((self.ra, self.dec), body.labels()):
+                    field.blockSignals(True)
+                    field.setText(value)
+                    field.blockSignals(False)
+            else:
+                sky = self.observe()
             h, d, alt, az = sky
             title = self.target.currentText().split("  ")[0].strip()
             self.map.target = (alt, az, title or "Target", h, d)
@@ -790,32 +864,40 @@ class Window(QWidget):
             home_ha = self.fields[-1].value()
             if self.state in ("OFFLINE", "HOME_REQUIRED") and home_ha in (-90, 90):
                 try:
-                    a, _, _ = plan((0, 0), sky, self.side.currentText(),
-                                   (home_ha, 0), self.config())
-                    self.target_limit = f"{self.ra_minutes(a):.1f} min (from home)"
+                    a, _, dt = plan((0, 0), sky, self.side.currentText(),
+                                   (home_ha, 0), self.config(), self.moon)
+                    self.target_limit = f"{self.target_minutes(a, dt):.1f} min (from home)"
                 except ValueError:
                     pass
-            self.preview.setText("Set home to preview the move.")
+            self.preview.setText("Moon below 1° minimum altitude." if lunar and alt < 1
+                                 else "Set home to preview the move.")
             return
         if self.offset[0] == 0:
             self.preview.setText("GoTo needs a verified home HA (±90°) in Setup or a star sync.")
             return
         try:
             a, b, dt = plan(
-                self.pos, sky, self.side.currentText(), self.offset, self.config()
+                self.pos, sky, self.side.currentText(), self.offset, self.config(), self.moon
             )
             ra, de = self.config()[:2]
             self.preview.setText(
                 f"Move RA {(a-self.pos[0])/ra:+.2f}°   ·   DEC {(b-self.pos[1])/de:+.2f}°\nApprox. {dt:.0f} s at hardware speed"
             )
             self.goal = a, b
+            self.arrival_delay = dt
+            if lunar:
+                available = body.available(dt, self.side.currentText(), self.goal, self.config())
+                self.preview.setText(
+                    f"Move RA {(a-self.pos[0])/ra:+.2f}°   ·   DEC {(b-self.pos[1])/de:+.2f}°\n"
+                    f"Slew ~{dt:.0f} s   ·   Moon tracking up to {available} min"
+                )
             if self.context_ok:
                 # The planner already accounts for sidereal motion during the slew.
-                self.target_limit = f"{self.ra_minutes(a):.1f} min"
+                self.target_limit = f"{self.target_minutes(a, dt):.1f} min"
         except ValueError as e:
             other = "B" if self.side.currentText() == "A" else "A"
             try:
-                plan(self.pos, sky, other, self.offset, self.config())
+                plan(self.pos, sky, other, self.offset, self.config(), self.moon)
             except ValueError:
                 self.preview.setText(str(e))
             else:
@@ -838,10 +920,16 @@ class Window(QWidget):
         if self.confirm(
             "Is the counterweight down and DEC at +90°?\nCheck clearance and driver directions. This registers the current pose and resets sync."
         ):
+            self.polar.invalidate()
+            if getattr(self,"site_conflict",False):
+                for field,value in zip(self.fields,self.local_site):
+                    field.setValue(value)
+                self.site_conflict=False
             self.reset_sync()
             self.note.setText(
                 "Check direction with small jogs. Center a known star before syncing."
             )
+            self.context_ok = True
             self.send("HOME " + " ".join(map(str, self.config())))
             self.refresh()
 
@@ -864,7 +952,9 @@ class Window(QWidget):
     def go(self):
         self.refresh()
         if self.goal and self.confirm(
-            self.preview.text() + "\nIs the full path clear?"
+            self.preview.text() + ("\nKeep the telescope away from the Sun throughout the slew."
+                                   if self.target.currentText() == "Moon" else "")
+            + "\nIs the full path clear?"
         ):
             self.refresh()
             if self.goal:
@@ -913,7 +1003,7 @@ class Window(QWidget):
             return
         try:
             h, d, alt, _ = self.observe()
-            if not alt >= 5:
+            if not alt >= 1:
                 raise ValueError()
             a, b = pose(h, d, self.side.currentText())
             ra, de = self.config()[:2]
@@ -925,18 +1015,56 @@ class Window(QWidget):
             self.note.setText(
                 f"Session sync applied. RA offset {self.offset[0]:+.3f}°   DEC offset {self.offset[1]:+.3f}°"
             )
+            if isinstance(self.link, TCP):
+                self.send("SYNC")
             self.refresh()
         except (ValueError, TypeError):
-            self.note.setText("Select a valid object above 5° altitude.")
+            self.note.setText("Select a valid object above 1° altitude.")
 
     def start(self):
-        ra, _, _, _, limit, _ = self.config()
-        if self.pos[0] + self.minutes.value() * 60 * 360 * ra / DAY > limit * ra:
-            self.note.setText("Session exceeds RA travel. Shorten it or reposition.")
+        if not self.track.isEnabled() or self.state in ("SLEW", "TRACK"):
             return
+        lunar = self.target.currentText() == "Moon"
+        recenter = self.recenter.isChecked()
+        minutes = self.minutes.value()
+        cfg = self.config()
+        ra, de, _, _, limit, _ = cfg
+        origin = tuple(self.pos)
+        delay = 0.0
+        if recenter or lunar:
+            # Recompute after the user's wait, including motion during correction.
+            self.refresh()
+            if self.goal is None:
+                self.note.setText(self.preview.text() or "No valid target for recentering.")
+                return
+            a, b = self.goal
+            if abs(a-origin[0]) > 4*ra or abs(b-origin[1]) > 4*de:
+                self.note.setText("More than 4° from target. Use Go to target first.")
+                return
+            if recenter:
+                origin = self.goal
+                delay = self.arrival_delay
 
-        self.note.setText("Requesting tracking. Wait for TRACK before disconnecting.")
-        self.send(f"T {self.minutes.value()} {self.session_context()}")
+        if lunar:
+            try:
+                cmd = self.moon.command(minutes, self.side.currentText(), origin,
+                                        cfg, self.session_context(), delay)
+            except ValueError as exc:
+                self.note.setText(str(exc))
+                return
+        else:
+            if origin[0] + minutes * 60 * 360 * ra / DAY > limit * ra:
+                self.note.setText("Session exceeds RA travel. Shorten it or reposition.")
+                return
+            cmd = f"T {minutes} {self.session_context()}"
+
+        if recenter and origin != tuple(self.pos):
+            self.sent_goal = origin
+            cmd = f"C {origin[0]} {origin[1]} {cmd}"
+            self.note.setText("Recentering. Stay connected until TRACK appears.")
+        else:
+            self.note.setText("Requesting tracking. Wait for TRACK before disconnecting.")
+        self.send(cmd)
 
     def stop_tracking(self):
         if self.state == "TRACK":
