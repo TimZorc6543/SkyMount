@@ -2,13 +2,6 @@
 
 <p align="center">Automated Celestial Object Locating and Tracking System</p>
 
-<p align="center">
-  <a href="Photos/16_9_26_M31.png">
-    <img src="Photos/M31-preview.jpg" alt="Andromeda Galaxy (M31) photographed with SkyMount" width="850">
-  </a>
-  <br>
-  <em>Andromeda Galaxy (M31) — captured using SkyMount, Askar 60F and Sony α6700.</em>
-</p>
 
 ## 1. Project Overview
 
